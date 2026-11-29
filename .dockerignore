@@ -1,3 +1,11 @@
 target
+fuzz
 .env
+.env.*
 .git
+*.pem
+*.key
+
+*.env
+*.env.*
+secrets/

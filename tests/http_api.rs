@@ -1,3 +1,8 @@
+use {{crate_name}}::api::rate_limit::RateLimiter;
+use {{crate_name}}::api::{self, state::AppState};
+use {{crate_name}}::application::auth::TokenIssuer;
+use {{crate_name}}::infrastructure::auth::JwtTokenService;
+
 use std::net::SocketAddr;
 use std::time::Duration;
 
@@ -5,25 +10,43 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode, header};
-use {{crate_name}}::api::rate_limit::RateLimiter;
-use {{crate_name}}::api::{self, state::AppState};
-use {{crate_name}}::application::auth::TokenIssuer;
-use {{crate_name}}::infrastructure::auth::JwtTokenService;
+
 use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
 
-const SECRET: &str = "test-secret";
+const SECRET: &str = "test-secret-at-least-thirty-two-random-bytes";
+
+fn test_state() -> AppState {
+    AppState::configured(
+        None,
+        {{crate_name}}::config::AppConfig {
+            jwt_secret: SECRET.into(),
+            encryption_key: [7; 32],
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
 
 fn app_without_database() -> Router {
-    api::router(AppState::new(None, SECRET), &[])
+    api::router(test_state(), &[])
 }
 
 fn json_post(path: &str, body: &str) -> Request<Body> {
-    Request::post(path)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(body.to_owned()))
-        .unwrap()
+    peer(
+        Request::post(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap(),
+    )
+}
+
+fn peer(mut request: Request<Body>) -> Request<Body> {
+    request
+        .extensions_mut()
+        .insert(ConnectInfo("127.0.0.1:5000".parse::<SocketAddr>().unwrap()));
+    request
 }
 
 async fn body_json(response: axum::response::Response) -> Value {
@@ -69,7 +92,9 @@ async fn register_without_database_is_a_configuration_error() {
 #[tokio::test]
 async fn me_requires_a_bearer_token() {
     let response = app_without_database()
-        .oneshot(Request::get("/api/v1/auth/me").body(Body::empty()).unwrap())
+        .oneshot(peer(
+            Request::get("/api/v1/auth/me").body(Body::empty()).unwrap(),
+        ))
         .await
         .unwrap();
 
@@ -80,12 +105,12 @@ async fn me_requires_a_bearer_token() {
 #[tokio::test]
 async fn me_rejects_an_invalid_token() {
     let response = app_without_database()
-        .oneshot(
+        .oneshot(peer(
             Request::get("/api/v1/auth/me")
                 .header(header::AUTHORIZATION, "Bearer not-a-token")
                 .body(Body::empty())
                 .unwrap(),
-        )
+        ))
         .await
         .unwrap();
 
@@ -95,16 +120,19 @@ async fn me_rejects_an_invalid_token() {
 #[tokio::test]
 async fn me_with_valid_token_reaches_the_database_check() {
     let token = JwtTokenService::new(SECRET)
-        .issue_access_token("user-1")
+        .issue_access_token(
+            "00000000-0000-4000-8000-000000000001",
+            "00000000-0000-4000-8000-000000000002",
+        )
         .unwrap();
 
     let response = app_without_database()
-        .oneshot(
+        .oneshot(peer(
             Request::get("/api/v1/auth/me")
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::empty())
                 .unwrap(),
-        )
+        ))
         .await
         .unwrap();
 
@@ -113,8 +141,7 @@ async fn me_with_valid_token_reaches_the_database_check() {
 
 #[tokio::test]
 async fn login_is_rate_limited_per_client() {
-    let state =
-        AppState::new(None, SECRET).with_rate_limiter(RateLimiter::new(2, Duration::from_secs(60)));
+    let state = test_state().with_rate_limiter(RateLimiter::new(2, Duration::from_secs(60)));
     let app = api::router(state, &[]);
     let client: SocketAddr = "10.0.0.1:5000".parse().unwrap();
 
@@ -133,4 +160,121 @@ async fn login_is_rate_limited_per_client() {
             StatusCode::TOO_MANY_REQUESTS
         ]
     );
+}
+
+#[tokio::test]
+async fn rejects_mass_assignment_and_oversized_json() {
+    let response=app_without_database().oneshot(json_post("/api/v1/auth/register",r#"{"display_name":"A","email":"a@example.com","password":"unique-long-password","is_admin":true}"#)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let response = app_without_database()
+        .oneshot(json_post("/api/v1/auth/login", &"x".repeat(17000)))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(response.headers()["cache-control"], "no-store");
+}
+#[tokio::test]
+async fn rejects_untrusted_browser_origins_and_cookie_only_authentication() {
+    let request = Request::get("/api/v1/auth/me")
+        .header("origin", "https://evil.example")
+        .body(Body::empty())
+        .unwrap();
+    let response = app_without_database().oneshot(peer(request)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let request = Request::get("/api/v1/auth/me")
+        .header("cookie", "access_token=fake")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app_without_database()
+            .oneshot(peer(request))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+#[tokio::test]
+async fn errors_hide_configuration_and_requests_require_peer_identity() {
+    let response = app_without_database()
+        .oneshot(json_post(
+            "/api/v1/auth/login",
+            r#"{"email":"a@example.com","password":"x"}"#,
+        ))
+        .await
+        .unwrap();
+    let body = body_json(response).await;
+    assert_eq!(body["message"], "service unavailable");
+    let response = app_without_database()
+        .oneshot(Request::get("/api/v1/auth/me").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn excess_inflight_requests_are_rejected_without_a_queue() {
+    let state = test_state();
+    let _permit = state
+        .requests
+        .clone()
+        .acquire_many_owned(128)
+        .await
+        .unwrap();
+    let response = api::router(state, &[])
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "60");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+}
+
+#[tokio::test]
+async fn every_sensitive_route_requires_a_live_session() {
+    let app = api::router(
+        test_state().with_rate_limiter(RateLimiter::new(100, Duration::from_secs(60))),
+        &[],
+    );
+    for path in [
+        "/auth/logout",
+        "/auth/logout-all",
+        "/auth/password/change",
+        "/auth/email/change",
+        "/auth/mfa/setup",
+        "/auth/mfa/confirm",
+        "/auth/mfa/disable",
+        "/auth/sessions/00000000-0000-4000-8000-000000000001/revoke",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(peer(
+                Request::post(format!("/api/v1{path}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "unprotected {path}"
+        );
+    }
+    for path in ["/auth/me", "/auth/sessions"] {
+        let response = app
+            .clone()
+            .oneshot(peer(
+                Request::get(format!("/api/v1{path}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "unprotected {path}"
+        );
+    }
 }

@@ -1,33 +1,59 @@
+# LOCAL DEVELOPMENT ONLY. See deploy/compose.production.yml for the production profile.
+x-app: &app
+  build: .
+  image: {{project-name}}:local
+  env_file: .env
+  environment: &environment
+    APP_ENV: local
+    HTTP_HOST: 0.0.0.0
+    DB_HOST: db
+    DB_DATABASE: {{crate_name}}
+    DB_USERNAME: app
+    DB_PASSWORD: local-development-only
+    DB_TLS: "false"
+    SMTP_HOST: mailpit
+    SMTP_PORT: "1025"
+    SMTP_TLS: "false"
+  depends_on:
+    db:
+      condition: service_healthy
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  read_only: true
+  tmpfs: [/tmp:size=16m,noexec,nosuid]
+  mem_limit: 512m
+  cpus: 2
+  pids_limit: 128
 services:
   db:
-    image: mysql:8.4
+    image: mysql:8.4@sha256:8c233bad33d520a7aae1c1e619c3a9775f4a1ba2d463d692fada04ec7f40be00
     environment:
-      MYSQL_ROOT_PASSWORD: root
+      MYSQL_ROOT_PASSWORD: local-migrations-only
       MYSQL_DATABASE: {{crate_name}}
-    ports:
-      - "3306:3306"
-    volumes:
-      - db_data:/var/lib/mysql
+      MYSQL_USER: app
+      MYSQL_PASSWORD: local-development-only
+    ports: ["127.0.0.1:3306:3306"]
+    volumes: [db_data:/var/lib/mysql]
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-uroot", "-proot"]
+      test: [CMD, mysqladmin, ping, --silent]
       interval: 5s
       timeout: 5s
-      retries: 20
-
+      retries: 30
+  mailpit:
+    image: axllent/mailpit:v1.27@sha256:e22dce5b36f93c77082e204a3942fb6b283b7896e057458400a4c88344c3df68
+    ports: ["127.0.0.1:8025:8025", "127.0.0.1:1025:1025"]
   app:
-    build: .
-    depends_on:
-      db:
-        condition: service_healthy
+    <<: *app
+    command: [serve]
+    ports: ["127.0.0.1:3001:3001"]
+  worker:
+    <<: *app
+    command: [worker]
     environment:
-      DB_HOST: db
-      DB_PORT: "3306"
-      DB_DATABASE: {{crate_name}}
-      DB_USERNAME: root
-      DB_PASSWORD: root
-      JWT_SECRET: development-only-secret
-    ports:
-      - "3001:3001"
-
+      <<: *environment
+      RUN_MIGRATIONS: "false"
+    depends_on:
+      app:
+        condition: service_started
 volumes:
   db_data:

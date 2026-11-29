@@ -1,15 +1,20 @@
-FROM rust:1-slim-bookworm AS build
+# syntax=docker/dockerfile:1
+FROM rust:1.94.0-slim-bookworm@sha256:a86cada82e36ebd7a9bffed7548792c55a952fdb20718eea9278a936bcb76e62 AS build
 WORKDIR /app
-COPY Cargo.toml Cargo.lock* ./
+COPY Cargo.toml Cargo.lock ./
 COPY src src
 COPY migrations migrations
-RUN cargo build --release
+# Persist downloads and compiled dependencies even when application sources change.
+# Copy the binary outside the cache mount so the runtime stage can access it.
+RUN --mount=type=cache,id={{project-name}}-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id={{project-name}}-cargo-target,target=/app/target,sharing=locked \
+    cargo build --release --locked \
+    && cp target/release/{{project-name}} /app/app
 
-FROM debian:bookworm-slim
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-COPY --from=build /app/target/release/{{project-name}} /usr/local/bin/app
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:eaa0c377a38e4c67f4192fd5fe9d24d39d51c4531613d97731537f9d33460ae4
+COPY --from=build --chmod=0555 /app/app /usr/local/bin/app
+USER 65532:65532
 ENV HTTP_HOST=0.0.0.0
 EXPOSE 3001
-CMD ["app"]
+ENTRYPOINT ["/usr/local/bin/app"]
+CMD ["serve-production"]

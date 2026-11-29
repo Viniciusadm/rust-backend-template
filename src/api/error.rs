@@ -7,7 +7,20 @@ use crate::errors::{AppError, CodedKind};
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
+        match &self {
+            AppError::Forbidden(_) => tracing::warn!(event = "authorization.denied"),
+            AppError::Unauthorized(_) => tracing::info!(event = "authentication.denied"),
+            AppError::TooManyRequests(_) => tracing::warn!(event = "request.rate_limited"),
+            AppError::Unavailable(_) => tracing::warn!(event = "service.unavailable"),
+            _ => {}
+        }
         let (status, code) = match &self {
+            AppError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            AppError::RequestTimeout => (StatusCode::REQUEST_TIMEOUT, "request_timeout"),
+            AppError::PayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
+            AppError::UnsupportedMediaType => {
+                (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type")
+            }
             AppError::Configuration(_) => (StatusCode::SERVICE_UNAVAILABLE, "configuration_error"),
             AppError::Conflict(_) => (StatusCode::CONFLICT, "conflict"),
             AppError::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden"),
@@ -33,15 +46,28 @@ impl IntoResponse for AppError {
                 tracing::error!(error = %self, "request failed with an internal error");
                 "internal server error".to_owned()
             }
+            AppError::Configuration(_) | AppError::Unavailable(_) => {
+                "service unavailable".to_owned()
+            }
             _ => self.client_message().to_owned(),
         };
-        (
+        let retry = matches!(
+            self,
+            AppError::TooManyRequests(_) | AppError::Unavailable(_)
+        );
+        let mut response = (
             status,
             Json(ErrorResponse {
                 code: code.to_owned(),
                 message,
             }),
         )
-            .into_response()
+            .into_response();
+        if retry {
+            response
+                .headers_mut()
+                .insert("retry-after", axum::http::HeaderValue::from_static("60"));
+        }
+        response
     }
 }

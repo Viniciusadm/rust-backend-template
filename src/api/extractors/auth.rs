@@ -1,35 +1,38 @@
-use axum::extract::FromRequestParts;
-use axum::http::header::AUTHORIZATION;
-use axum::http::request::Parts;
-
-use crate::api::state::AppState;
-use crate::application::auth::TokenVerifier;
-use crate::errors::AppError;
-use crate::infrastructure::auth::JwtTokenService;
-
-#[derive(Debug, Clone)]
-pub struct AuthenticatedUser {
-    pub user_id: String,
-}
-
+use crate::{
+    api::state::AppState,
+    application::auth::{Principal, SecurityRepository, TokenVerifier},
+    errors::AppError,
+};
+use axum::{
+    extract::FromRequestParts,
+    http::{header::AUTHORIZATION, request::Parts},
+};
+#[derive(Clone, Debug)]
+pub struct AuthenticatedUser(pub Principal);
 impl FromRequestParts<AppState> for AuthenticatedUser {
     type Rejection = AppError;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        state: &AppState,
-    ) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, AppError> {
+        if parts.headers.get_all(AUTHORIZATION).iter().count() != 1 {
+            return Err(invalid());
+        }
         let token = parts
             .headers
             .get(AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| AppError::Unauthorized("missing bearer token".to_owned()))?;
-
-        let user_id = JwtTokenService::new(state.jwt_secret.clone()).verify_access_token(token)?;
-
-        Ok(Self { user_id })
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+            .map(|(_, token)| token)
+            .filter(|s| !s.is_empty() && !s.contains(char::is_whitespace))
+            .ok_or_else(invalid)?;
+        let identity = state.tokens.verify_access_token(token)?;
+        let principal = state
+            .user_repository()?
+            .authenticate_session(&identity.user_id, &identity.session_id)
+            .await?
+            .ok_or_else(invalid)?;
+        Ok(Self(principal))
     }
+}
+fn invalid() -> AppError {
+    AppError::Unauthorized("invalid credentials".into())
 }

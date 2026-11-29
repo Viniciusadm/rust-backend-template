@@ -1,2 +1,14 @@
 /target
+/fuzz/target
+/fuzz/artifacts
+/fuzz/corpus
 .env
+.env.*
+!.env.example
+*.pem
+*.key
+
+*.env
+*.env.*
+secrets/
+!.env.example

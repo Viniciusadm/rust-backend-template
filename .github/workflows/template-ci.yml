@@ -1,34 +1,105 @@
-name: Template CI
-
+name: Template security CI
 on:
   push:
-    branches: [master]
+    branches: [master, main]
   pull_request:
-
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
 jobs:
-  generated-project:
+  security:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      mailpit:
+        image: axllent/mailpit:v1.27@sha256:e22dce5b36f93c77082e204a3942fb6b283b7896e057458400a4c88344c3df68
+        ports: ['1025:1025', '8025:8025']
+      mysql:
+        image: mysql:8.4@sha256:8c233bad33d520a7aae1c1e619c3a9775f4a1ba2d463d692fada04ec7f40be00
+        env:
+          MYSQL_ROOT_PASSWORD: ci-disposable-only
+          MYSQL_DATABASE: security_ci
+        ports: ['3306:3306']
+        options: >-
+          --health-cmd="mysqladmin ping --silent"
+          --health-interval=5s --health-timeout=5s --health-retries=30
+    env:
+      TEST_SMTP_PORT: 1025
+      TEST_MAILPIT_PORT: 8025
+      TEST_DATABASE_URL: mysql://root:ci-disposable-only@127.0.0.1:3306/security_ci
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: 1.94.0
           components: rustfmt, clippy
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2
         with:
-          tool: cargo-generate
-      - name: Generate a project from the template
-        run: cargo generate --path . --name ci-app --destination "$RUNNER_TEMP" --silent
-      - name: Check the generated CI workflow exists
-        run: test -f "$RUNNER_TEMP/ci-app/.github/workflows/ci.yml"
-      - uses: Swatinem/rust-cache@v2
+          tool: cargo-deny@0.22.1,cargo-generate@0.23.12
+      - name: Generate the application and its lockfile
+        run: |
+          cargo generate --path . --name ci-app --destination "$RUNNER_TEMP" --silent
+          cargo generate-lockfile --manifest-path "$RUNNER_TEMP/ci-app/Cargo.toml"
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           workspaces: ${{ runner.temp }}/ci-app
+      - name: Require a committed dependency lockfile
+        working-directory: ${{ runner.temp }}/ci-app
+        run: test -f Cargo.lock
       - name: Format
         working-directory: ${{ runner.temp }}/ci-app
         run: cargo fmt --all --check
       - name: Clippy
         working-directory: ${{ runner.temp }}/ci-app
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Test
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Unit and HTTP contracts
         working-directory: ${{ runner.temp }}/ci-app
-        run: cargo test
+        run: cargo test --locked
+      - name: MySQL security and concurrency contracts
+        working-directory: ${{ runner.temp }}/ci-app
+        run: cargo test --locked --test security_mysql -- --ignored
+      - name: Vulnerabilities, licenses and dependency sources
+        working-directory: ${{ runner.temp }}/ci-app
+        run: cargo deny check
+      - name: Build the runtime image
+        working-directory: ${{ runner.temp }}/ci-app
+        run: docker build --tag security-ci:local .
+      - name: Exercise the hardened container over HTTP
+        working-directory: ${{ runner.temp }}/ci-app
+        run: python3 scripts/security-smoke.py security-ci:local
+      - name: Scan dependencies and secrets
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1ca # v0.35.0
+        with:
+          version: v0.76.2
+          scan-type: fs
+          scan-ref: ${{ runner.temp }}/ci-app
+          scanners: vuln,secret
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+          skip-dirs: target,.git,fuzz/target
+      - name: Scan the runtime image
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1ca
+        with:
+          version: v0.76.2
+          image-ref: security-ci:local
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          exit-code: '1'
+      - name: Dependency SBOM
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1ca
+        with:
+          version: v0.76.2
+          scan-type: fs
+          scan-ref: ${{ runner.temp }}/ci-app
+          format: cyclonedx
+          output: dependencies.cdx.json
+          skip-dirs: target,.git,fuzz/target
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dependency-sbom
+          path: dependencies.cdx.json
+          retention-days: 14

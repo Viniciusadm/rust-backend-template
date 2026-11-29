@@ -3,6 +3,10 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppError {
     Configuration(String),
+    Unavailable(String),
+    PayloadTooLarge,
+    RequestTimeout,
+    UnsupportedMediaType,
     Conflict(String),
     Forbidden(String),
     Internal(String),
@@ -59,7 +63,11 @@ impl AppError {
     /// the HTTP response body. `Display` keeps the prefixed form for logs.
     pub fn client_message(&self) -> &str {
         match self {
-            Self::Configuration(message)
+            Self::PayloadTooLarge => "request body too large",
+            Self::RequestTimeout => "request timed out",
+            Self::UnsupportedMediaType => "application/json required",
+            Self::Unavailable(message)
+            | Self::Configuration(message)
             | Self::Conflict(message)
             | Self::Forbidden(message)
             | Self::Internal(message)
@@ -76,6 +84,10 @@ impl AppError {
 impl fmt::Display for AppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::PayloadTooLarge => write!(f, "request body too large"),
+            Self::RequestTimeout => write!(f, "request timed out"),
+            Self::UnsupportedMediaType => write!(f, "unsupported media type"),
+            Self::Unavailable(_) => write!(f, "service unavailable"),
             Self::Configuration(message) => write!(f, "configuration error: {message}"),
             Self::Conflict(message) => write!(f, "conflict: {message}"),
             Self::Forbidden(message) => write!(f, "forbidden: {message}"),
@@ -94,7 +106,14 @@ impl std::error::Error for AppError {}
 
 impl From<sqlx::Error> for AppError {
     fn from(value: sqlx::Error) -> Self {
-        Self::Persistence(value.to_string())
+        tracing::error!(event = "database.error", code = ?value.as_database_error().and_then(|e| e.code()));
+        match value {
+            sqlx::Error::PoolTimedOut
+            | sqlx::Error::PoolClosed
+            | sqlx::Error::Io(_)
+            | sqlx::Error::Tls(_) => Self::Unavailable("database unavailable".into()),
+            _ => Self::Persistence("database operation failed".to_owned()),
+        }
     }
 }
 

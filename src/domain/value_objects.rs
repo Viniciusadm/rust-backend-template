@@ -4,8 +4,8 @@ pub struct DomainId(String);
 impl DomainId {
     pub fn new(value: impl Into<String>) -> Result<Self, DomainValidationError> {
         let value = value.into();
-        if value.trim().is_empty() {
-            return Err(DomainValidationError::Empty("id"));
+        if uuid::Uuid::parse_str(&value).is_err() {
+            return Err(DomainValidationError::Invalid("id"));
         }
         Ok(Self(value))
     }
@@ -24,7 +24,7 @@ impl NonEmptyString {
         field: &'static str,
     ) -> Result<Self, DomainValidationError> {
         let value = value.into().trim().to_owned();
-        if value.is_empty() {
+        if value.is_empty() || value.chars().count() > 140 || value.chars().any(char::is_control) {
             return Err(DomainValidationError::Empty(field));
         }
         Ok(Self(value))
@@ -41,7 +41,27 @@ pub struct Email(String);
 impl Email {
     pub fn new(value: impl Into<String>) -> Result<Self, DomainValidationError> {
         let value = value.into().trim().to_ascii_lowercase();
-        if !value.contains('@') || value.starts_with('@') || value.ends_with('@') {
+        let valid = value.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty()
+                && local.len() <= 64
+                && !local.starts_with('.')
+                && !local.ends_with('.')
+                && !local.contains("..")
+                && local
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".!#$%&'*+-/=?^_`{|}~".contains(&b))
+                && domain.contains('.')
+                && domain.split('.').all(|label| {
+                    !label.is_empty()
+                        && label.len() <= 63
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+        });
+        if value.len() > 254 || !valid {
             return Err(DomainValidationError::Invalid("email"));
         }
         Ok(Self(value))
@@ -58,8 +78,10 @@ pub struct UtcDateTime(String);
 impl UtcDateTime {
     pub fn new_iso8601(value: impl Into<String>) -> Result<Self, DomainValidationError> {
         let value = value.into();
-        if value.trim().is_empty() {
-            return Err(DomainValidationError::Empty("utc_datetime"));
+        if time::OffsetDateTime::parse(&value, &time::format_description::well_known::Rfc3339)
+            .is_err()
+        {
+            return Err(DomainValidationError::Invalid("utc_datetime"));
         }
         Ok(Self(value))
     }

@@ -1,6 +1,7 @@
 [package]
 name = "{{project-name}}"
 version = "0.1.0"
+publish = false
 edition = "2024"
 rust-version = "1.94"
 
@@ -8,18 +9,36 @@ rust-version = "1.94"
 axum = "0.8"
 argon2 = "0.6"
 async-trait = "0.1"
-chrono = "0.4"
+aes-gcm = "0.10"
+base64 = "0.22"
+getrandom = "0.4"
+sha2 = "0.10"
+subtle = "2"
+zeroize = "1"
+url = "2"
+ipnet = "2"
+totp-rs = { version = "5", features = ["gen_secret", "otpauth"] }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls", "ring", "webpki-roots"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
 dotenvy = "0.15"
-jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "mysql", "mysql-rsa", "migrate", "macros", "chrono", "uuid"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "mysql", "mysql-rsa", "migrate", "macros", "time"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
-tower-http = { version = "0.7", features = ["cors", "trace"] }
+tower-http = { version = "0.7", features = ["cors", "trace", "timeout", "limit"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
+
+# Keep useful backtrace locations without full variable/type debug information.
+# Test builds inherit this setting; incremental compilation stays enabled.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+strip = "symbols"

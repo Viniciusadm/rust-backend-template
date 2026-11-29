@@ -1,8 +1,15 @@
-use std::env;
-use std::fmt;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+//! Environment parsing is strict. Secrets deliberately do not implement Debug.
+use base64::{Engine, engine::general_purpose::STANDARD};
+use ipnet::IpNet;
+use std::{
+    collections::HashMap,
+    env, fmt,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    str::FromStr,
+};
+use url::Url;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct DatabaseConfig {
     pub host: String,
     pub port: u16,
@@ -10,157 +17,377 @@ pub struct DatabaseConfig {
     pub username: String,
     pub password: String,
     pub max_connections: u32,
+    pub tls: bool,
+    pub ca: Option<String>,
 }
-
-impl DatabaseConfig {
-    pub fn from_env() -> Option<Self> {
-        let database = env::var("DB_DATABASE")
-            .ok()
-            .filter(|value| !value.is_empty())?;
-        let host = env::var("DB_HOST").unwrap_or_else(|_| "127.0.0.1".to_owned());
-        let port = env::var("DB_PORT")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(3306);
-        let username = env::var("DB_USERNAME").unwrap_or_else(|_| "root".to_owned());
-        let password = env::var("DB_PASSWORD").unwrap_or_default();
-        let max_connections = parse_or("DB_MAX_CONNECTIONS", 30);
-
-        Some(Self {
-            host,
-            port,
-            database,
-            username,
-            password,
-            max_connections,
-        })
-    }
+#[derive(Clone)]
+pub struct SmtpConfig {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub from: String,
+    pub tls: bool,
 }
-
-const DEVELOPMENT_JWT_SECRET: &str = "development-only-secret";
-const MIN_PRODUCTION_JWT_SECRET_LENGTH: usize = 32;
-
+#[derive(Clone)]
+pub struct AppConfig {
+    pub production: bool,
+    pub host: IpAddr,
+    pub port: u16,
+    pub database: Option<DatabaseConfig>,
+    pub jwt_secret: String,
+    pub jwt_previous_secret: Option<String>,
+    pub jwt_issuer: String,
+    pub jwt_audience: String,
+    pub encryption_key: [u8; 32],
+    pub previous_encryption_key: Option<[u8; 32]>,
+    pub cors_origins: Vec<String>,
+    pub trusted_proxies: Vec<IpNet>,
+    pub auth_rate_limit_max: u32,
+    pub auth_rate_limit_window_seconds: u64,
+    pub run_migrations: bool,
+    pub smtp: Option<SmtpConfig>,
+    pub public_url: String,
+    pub password_blocklist: Option<String>,
+    pub hash_concurrency: usize,
+    pub global_rate_limit_max: u32,
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigError(String);
-
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "invalid configuration: {}", self.0)
     }
 }
-
 impl std::error::Error for ConfigError {}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AppConfig {
-    pub host: IpAddr,
-    pub port: u16,
-    pub database: Option<DatabaseConfig>,
-    pub jwt_secret: String,
-    pub cors_origins: Vec<String>,
-    pub auth_rate_limit_max: u32,
-    pub auth_rate_limit_window_seconds: u64,
-    pub run_migrations: bool,
-}
-
 impl AppConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
-        let host = env::var("HTTP_HOST")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
-        let port = env::var("HTTP_PORT")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(3001);
-        let database = DatabaseConfig::from_env();
-        let is_production = env::var("APP_ENV")
-            .map(|value| value.eq_ignore_ascii_case("production"))
-            .unwrap_or(false);
-        let jwt_secret = resolve_jwt_secret(env::var("JWT_SECRET").ok(), is_production)?;
-        let auth_rate_limit_max = parse_or("AUTH_RATE_LIMIT_MAX", 10);
-        let auth_rate_limit_window_seconds = parse_or("AUTH_RATE_LIMIT_WINDOW_SECONDS", 60);
-        let cors_origins = parse_origins(&env::var("CORS_ORIGINS").unwrap_or_default());
-        let run_migrations = env::var("RUN_MIGRATIONS")
-            .map(|value| !matches!(value.as_str(), "0" | "false" | "FALSE" | "no" | "NO"))
-            .unwrap_or(true);
-
+        Self::parse(&env::vars().collect())
+    }
+    pub fn parse(v: &HashMap<String, String>) -> Result<Self, ConfigError> {
+        let get = |k: &str, d: &str| v.get(k).cloned().unwrap_or_else(|| d.to_owned());
+        let production = match v.get("APP_ENV").map(String::as_str) {
+            Some("production") => true,
+            Some("local" | "test") => false,
+            _ => {
+                return Err(err(
+                    "APP_ENV must be explicitly set to local, test or production",
+                ));
+            }
+        };
+        let secret = get("JWT_SECRET", "");
+        if secret.len() < 32
+            || secret.chars().all(|c| secret.starts_with(c))
+            || secret.contains("development")
+        {
+            return Err(err(
+                "JWT_SECRET must be a random secret of at least 32 bytes",
+            ));
+        }
+        let previous = v.get("JWT_PREVIOUS_SECRET").cloned();
+        if previous
+            .as_ref()
+            .is_some_and(|s| s.len() < 32 || s == &secret)
+        {
+            return Err(err("invalid JWT_PREVIOUS_SECRET"));
+        }
+        let key = STANDARD
+            .decode(get("DATA_ENCRYPTION_KEY", ""))
+            .map_err(|_| err("DATA_ENCRYPTION_KEY must be base64"))?;
+        let encryption_key: [u8; 32] = key
+            .try_into()
+            .map_err(|_| err("DATA_ENCRYPTION_KEY must decode to 32 bytes"))?;
+        if encryption_key.iter().all(|b| *b == encryption_key[0]) {
+            return Err(err("DATA_ENCRYPTION_KEY must be randomly generated"));
+        }
+        let previous_encryption_key = v
+            .get("DATA_PREVIOUS_ENCRYPTION_KEY")
+            .map(|s| {
+                let b = STANDARD
+                    .decode(s)
+                    .map_err(|_| err("invalid DATA_PREVIOUS_ENCRYPTION_KEY"))?;
+                let k: [u8; 32] = b
+                    .try_into()
+                    .map_err(|_| err("invalid previous encryption key length"))?;
+                if k == encryption_key {
+                    return Err(err("previous and current encryption keys must differ"));
+                }
+                Ok(k)
+            })
+            .transpose()?;
+        let public_url = get("PUBLIC_URL", "http://localhost:3000");
+        validate_url(&public_url, production)?;
+        let cors_origins = get("CORS_ORIGINS", "")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        for origin in &cors_origins {
+            let url = validate_url(origin, production)?;
+            if url.origin().ascii_serialization() != *origin {
+                return Err(err(
+                    "CORS_ORIGINS must contain exact origins without paths or trailing slashes",
+                ));
+            }
+        }
+        let trusted_proxies = get("TRUSTED_PROXIES", "")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.parse().map_err(|_| err("invalid TRUSTED_PROXIES CIDR")))
+            .collect::<Result<Vec<IpNet>, _>>()?;
+        if trusted_proxies
+            .iter()
+            .any(|network| network.prefix_len() == 0)
+        {
+            return Err(err("TRUSTED_PROXIES cannot trust every address"));
+        }
+        for key in ["JWT_ISSUER", "JWT_AUDIENCE"] {
+            if v.get(key).is_some_and(|s| {
+                s.is_empty() || s.len() > 128 || s.chars().any(char::is_control) || s.contains(':')
+            }) {
+                return Err(err("invalid JWT issuer/audience label"));
+            }
+        }
+        let run_migrations = boolean(v, "RUN_MIGRATIONS", !production)?;
+        if production && run_migrations {
+            return Err(err("production migrations must run separately"));
+        }
+        let database = match v.get("DB_DATABASE").filter(|s| !s.is_empty()) {
+            Some(name) => {
+                let username = get("DB_USERNAME", "app");
+                let password = get("DB_PASSWORD", "");
+                let tls = boolean(v, "DB_TLS", production)?;
+                if production && (username == "root" || password.is_empty() || !tls) {
+                    return Err(err(
+                        "production requires a non-root database user, password and verified TLS",
+                    ));
+                }
+                Some(DatabaseConfig {
+                    host: get("DB_HOST", "127.0.0.1"),
+                    port: number(v, "DB_PORT", 3306, 1, 65535)?,
+                    database: name.clone(),
+                    username,
+                    password,
+                    max_connections: number(v, "DB_MAX_CONNECTIONS", 10, 1, 100)?,
+                    tls,
+                    ca: v.get("DB_TLS_CA").cloned(),
+                })
+            }
+            None if production => return Err(err("DB_DATABASE is required in production")),
+            None => None,
+        };
+        let smtp = match v.get("SMTP_HOST").filter(|s| !s.is_empty()) {
+            Some(host) => Some(SmtpConfig {
+                host: host.clone(),
+                port: number(v, "SMTP_PORT", 465, 1, 65535)?,
+                username: get("SMTP_USERNAME", ""),
+                password: get("SMTP_PASSWORD", ""),
+                from: get("SMTP_FROM", ""),
+                tls: boolean(v, "SMTP_TLS", true)?,
+            }),
+            None if production => {
+                return Err(err(
+                    "SMTP_HOST is required for account recovery and verification",
+                ));
+            }
+            None => None,
+        };
+        if production
+            && smtp.as_ref().is_some_and(|s| {
+                !s.tls || s.username.is_empty() || s.password.is_empty() || s.from.is_empty()
+            })
+        {
+            return Err(err(
+                "production SMTP requires TLS, credentials and a sender",
+            ));
+        }
+        let password_blocklist = v.get("PASSWORD_BLOCKLIST_FILE").cloned();
+        if production && password_blocklist.is_none() {
+            return Err(err("PASSWORD_BLOCKLIST_FILE is required in production"));
+        }
         Ok(Self {
-            host,
-            port,
+            production,
+            host: get("HTTP_HOST", "127.0.0.1")
+                .parse()
+                .map_err(|_| err("invalid HTTP_HOST"))?,
+            port: number(v, "HTTP_PORT", 3001, 1, 65535)?,
             database,
-            jwt_secret,
+            jwt_secret: secret,
+            jwt_previous_secret: previous,
+            jwt_issuer: get("JWT_ISSUER", "backend"),
+            jwt_audience: get("JWT_AUDIENCE", "backend-api"),
+            encryption_key,
+            previous_encryption_key,
             cors_origins,
-            auth_rate_limit_max,
-            auth_rate_limit_window_seconds,
+            trusted_proxies,
+            auth_rate_limit_max: number(v, "AUTH_RATE_LIMIT_MAX", 10, 1, 100)?,
+            auth_rate_limit_window_seconds: number(
+                v,
+                "AUTH_RATE_LIMIT_WINDOW_SECONDS",
+                60,
+                10,
+                3600,
+            )?,
             run_migrations,
+            smtp,
+            public_url,
+            password_blocklist,
+            hash_concurrency: number(v, "HASH_CONCURRENCY", 2, 1, 8)?,
+            global_rate_limit_max: number(v, "GLOBAL_RATE_LIMIT_MAX", 600, 60, 60000)?,
         })
     }
-
     pub fn http_addr(&self) -> SocketAddr {
         SocketAddr::new(self.host, self.port)
     }
 }
-
-fn resolve_jwt_secret(value: Option<String>, is_production: bool) -> Result<String, ConfigError> {
-    if !is_production {
-        return Ok(value.unwrap_or_else(|| DEVELOPMENT_JWT_SECRET.to_owned()));
+fn err(s: &str) -> ConfigError {
+    ConfigError(s.to_owned())
+}
+fn number<T>(
+    v: &HashMap<String, String>,
+    key: &str,
+    default: T,
+    min: T,
+    max: T,
+) -> Result<T, ConfigError>
+where
+    T: FromStr + PartialOrd + Copy,
+{
+    let n = match v.get(key) {
+        Some(s) => s.parse().map_err(|_| err(&format!("invalid {key}")))?,
+        None => default,
+    };
+    if n < min || n > max {
+        return Err(err(&format!("out of range {key}")));
     }
-    match value {
-        Some(secret)
-            if secret.len() >= MIN_PRODUCTION_JWT_SECRET_LENGTH
-                && secret != DEVELOPMENT_JWT_SECRET =>
-        {
-            Ok(secret)
+    Ok(n)
+}
+fn boolean(v: &HashMap<String, String>, key: &str, default: bool) -> Result<bool, ConfigError> {
+    match v.get(key).map(String::as_str) {
+        None => Ok(default),
+        Some("true") => Ok(true),
+        Some("false") => Ok(false),
+        _ => Err(err(&format!("{key} must be true or false"))),
+    }
+}
+fn validate_url(s: &str, production: bool) -> Result<Url, ConfigError> {
+    let u = Url::parse(s).map_err(|_| err("invalid URL"))?;
+    if !matches!(u.scheme(), "http" | "https")
+        || u.host_str().is_none()
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.query().is_some()
+        || u.fragment().is_some()
+        || (production && u.scheme() != "https")
+    {
+        return Err(err(
+            "URL must be an absolute HTTP(S) URL without credentials, query or fragment; production requires HTTPS",
+        ));
+    }
+    Ok(u)
+}
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            production: false,
+            host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 3001,
+            database: None,
+            jwt_secret: String::new(),
+            jwt_previous_secret: None,
+            jwt_issuer: "backend".into(),
+            jwt_audience: "backend-api".into(),
+            encryption_key: [0; 32],
+            previous_encryption_key: None,
+            cors_origins: vec![],
+            trusted_proxies: vec![],
+            auth_rate_limit_max: 10,
+            auth_rate_limit_window_seconds: 60,
+            run_migrations: false,
+            smtp: None,
+            public_url: "http://localhost:3000".into(),
+            password_blocklist: None,
+            hash_concurrency: 2,
+            global_rate_limit_max: 600,
         }
-        _ => Err(ConfigError(format!(
-            "JWT_SECRET must be set to a custom value with at least {MIN_PRODUCTION_JWT_SECRET_LENGTH} characters when APP_ENV=production"
-        ))),
     }
 }
-
-fn parse_or<T: std::str::FromStr>(name: &str, default: T) -> T {
-    env::var(name)
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(default)
-}
-
-fn parse_origins(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
-        .filter(|origin| !origin.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn development_falls_back_to_default_secret() {
-        assert_eq!(
-            resolve_jwt_secret(None, false).unwrap(),
-            DEVELOPMENT_JWT_SECRET
-        );
+    fn values() -> HashMap<String, String> {
+        HashMap::from([
+            ("APP_ENV".into(), "local".into()),
+            (
+                "JWT_SECRET".into(),
+                "test-key-with-at-least-thirty-two-random-bytes".into(),
+            ),
+            (
+                "DATA_ENCRYPTION_KEY".into(),
+                STANDARD.encode((0u8..32).collect::<Vec<_>>()),
+            ),
+        ])
     }
-
     #[test]
-    fn production_requires_strong_custom_secret() {
-        assert!(resolve_jwt_secret(None, true).is_err());
-        assert!(resolve_jwt_secret(Some("short".to_owned()), true).is_err());
-        assert!(resolve_jwt_secret(Some(DEVELOPMENT_JWT_SECRET.to_owned()), true).is_err());
-        assert!(resolve_jwt_secret(Some("x".repeat(32)), true).is_ok());
+    fn rejects_missing_environment_and_secrets() {
+        assert!(AppConfig::parse(&HashMap::new()).is_err());
+        let mut v = values();
+        v.insert("APP_ENV".into(), "prod".into());
+        assert!(AppConfig::parse(&v).is_err());
     }
-
     #[test]
-    fn parses_comma_separated_origins() {
-        assert_eq!(
-            parse_origins(" https://a.com, https://b.com ,,"),
-            vec!["https://a.com", "https://b.com"]
-        );
-        assert!(parse_origins("").is_empty());
+    fn rejects_bad_numbers_and_origins() {
+        let mut v = values();
+        v.insert("HTTP_PORT".into(), "oops".into());
+        assert!(AppConfig::parse(&v).is_err());
+        v.remove("HTTP_PORT");
+        v.insert("CORS_ORIGINS".into(), "https://example.com/path".into());
+        assert!(AppConfig::parse(&v).is_err());
+    }
+    #[test]
+    fn local_configuration_is_valid() {
+        assert!(AppConfig::parse(&values()).is_ok());
+    }
+    #[test]
+    fn production_rejects_local_defaults() {
+        let mut v = values();
+        v.insert("APP_ENV".into(), "production".into());
+        assert!(AppConfig::parse(&v).is_err());
+    }
+    #[test]
+    fn production_requires_each_transport_secret_and_migration_control() {
+        let mut v = values();
+        for (k, value) in [
+            ("APP_ENV", "production"),
+            ("PUBLIC_URL", "https://frontend.example"),
+            ("DB_DATABASE", "app"),
+            ("DB_USERNAME", "app_runtime"),
+            ("DB_PASSWORD", "test-only-db-password"),
+            ("SMTP_HOST", "smtp.example.com"),
+            ("SMTP_USERNAME", "smtp-user"),
+            ("SMTP_PASSWORD", "smtp-test-only-password"),
+            ("SMTP_FROM", "security@example.com"),
+            ("PASSWORD_BLOCKLIST_FILE", "/run/security/passwords.sha256"),
+        ] {
+            v.insert(k.into(), value.into());
+        }
+        assert!(AppConfig::parse(&v).is_ok());
+        for (k, value) in [
+            ("DB_USERNAME", "root"),
+            ("DB_PASSWORD", ""),
+            ("DB_TLS", "false"),
+            ("SMTP_TLS", "false"),
+            ("SMTP_PASSWORD", ""),
+            ("RUN_MIGRATIONS", "true"),
+            ("PUBLIC_URL", "http://frontend.example"),
+            ("TRUSTED_PROXIES", "0.0.0.0/0"),
+            ("AUTH_RATE_LIMIT_MAX", "0"),
+        ] {
+            let mut invalid = v.clone();
+            invalid.insert(k.into(), value.into());
+            assert!(AppConfig::parse(&invalid).is_err(), "accepted unsafe {k}");
+        }
     }
 }

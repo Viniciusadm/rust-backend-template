@@ -1,0 +1,29 @@
+name: Scheduled fuzzing
+on:
+  schedule:
+    - cron: '41 4 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: nightly
+      - uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e
+        with:
+          tool: cargo-fuzz,cargo-generate@0.23.12
+      - name: Fuzz the generated application
+        run: |
+          # Template checkouts have a placeholder package name; generated services do not.
+          if rg -q '\{\{project-name\}\}' Cargo.toml; then
+            cargo generate --path . --name fuzz-app --destination "$RUNNER_TEMP" --silent
+            cd "$RUNNER_TEMP/fuzz-app"
+          fi
+          cargo fuzz run untrusted_inputs -- -max_total_time=120 -rss_limit_mb=1024 -max_len=20000

@@ -1,50 +1,98 @@
+use crate::{
+    api::rate_limit::RateLimiter,
+    application::auth::AuthUseCases,
+    config::AppConfig,
+    errors::AppError,
+    infrastructure::{
+        auth::{Argon2PasswordHasher, JwtTokenService, PasswordPolicy},
+        crypto::Vault,
+        repositories::mysql_users::MySqlUserRepository,
+    },
+};
 use sqlx::MySqlPool;
-
-use crate::api::rate_limit::RateLimiter;
-use crate::application::auth::AuthUseCases;
-use crate::errors::AppError;
-use crate::infrastructure::auth::{Argon2PasswordHasher, JwtTokenService};
-use crate::infrastructure::repositories::mysql_users::MySqlUserRepository;
-
+use std::sync::Arc;
 pub type DefaultAuthUseCases =
     AuthUseCases<MySqlUserRepository, Argon2PasswordHasher, JwtTokenService>;
-
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppState {
     pub db: Option<MySqlPool>,
-    pub jwt_secret: String,
+    pub config: Arc<AppConfig>,
     pub rate_limiter: RateLimiter,
+    pub read_limiter: RateLimiter,
+    pub global_limiter: RateLimiter,
+    pub passwords: Argon2PasswordHasher,
+    pub tokens: JwtTokenService,
+    pub vault: Vault,
+    pub policy: PasswordPolicy,
+    pub requests: Arc<tokio::sync::Semaphore>,
 }
-
 impl AppState {
-    pub fn new(db: Option<MySqlPool>, jwt_secret: impl Into<String>) -> Self {
-        Self {
-            db,
-            jwt_secret: jwt_secret.into(),
-            rate_limiter: RateLimiter::disabled(),
+    pub fn configured(db: Option<MySqlPool>, config: AppConfig) -> Result<Self, AppError> {
+        if config.jwt_secret.len() < 32 || config.encryption_key == [0; 32] {
+            return Err(AppError::Configuration(
+                "load non-default secrets before creating application state".into(),
+            ));
         }
+        let tokens = JwtTokenService::configured(
+            config.jwt_secret.clone(),
+            config.jwt_previous_secret.clone(),
+            config.jwt_issuer.clone(),
+            config.jwt_audience.clone(),
+        );
+        let vault = Vault::with_previous(
+            &config.encryption_key,
+            config.previous_encryption_key.as_ref(),
+        );
+        let policy = PasswordPolicy::load(config.password_blocklist.as_deref())?;
+        let passwords = Argon2PasswordHasher::new(config.hash_concurrency)?;
+        Ok(Self {
+            db,
+            global_limiter: RateLimiter::new(
+                config.global_rate_limit_max,
+                std::time::Duration::from_secs(60),
+            ),
+            read_limiter: RateLimiter::new(120, std::time::Duration::from_secs(60)),
+            rate_limiter: RateLimiter::new(
+                config.auth_rate_limit_max,
+                std::time::Duration::from_secs(config.auth_rate_limit_window_seconds),
+            ),
+            config: Arc::new(config),
+            passwords,
+            tokens,
+            vault,
+            policy,
+            requests: Arc::new(tokio::sync::Semaphore::new(128)),
+        })
     }
-
     pub fn with_rate_limiter(mut self, rate_limiter: RateLimiter) -> Self {
         self.rate_limiter = rate_limiter;
         self
     }
-
     pub fn db(&self) -> Result<MySqlPool, AppError> {
-        self.db.clone().ok_or_else(|| {
-            AppError::Configuration("database is not configured (set DB_DATABASE)".to_owned())
-        })
+        self.db
+            .clone()
+            .ok_or_else(|| AppError::Configuration("database unavailable".into()))
     }
-
     pub fn user_repository(&self) -> Result<MySqlUserRepository, AppError> {
-        Ok(MySqlUserRepository::new(self.db()?))
+        Ok(MySqlUserRepository::new(self.db()?, self.vault.clone()))
     }
-
     pub fn auth_use_cases(&self) -> Result<DefaultAuthUseCases, AppError> {
         Ok(AuthUseCases::new(
             self.user_repository()?,
-            Argon2PasswordHasher,
-            JwtTokenService::new(self.jwt_secret.clone()),
+            self.passwords.clone(),
+            self.tokens.clone(),
+            self.vault.clone(),
+            self.policy.clone(),
+            self.config.jwt_issuer.clone(),
         ))
+    }
+    pub async fn limit_account(&self, account: &str) -> Result<(), AppError> {
+        let canonical = account.trim().to_ascii_lowercase();
+        self.rate_limiter
+            .check(
+                self.db.as_ref(),
+                &format!("{}:account:{canonical}", self.config.jwt_secret),
+            )
+            .await
     }
 }

@@ -1,0 +1,29 @@
+# Provide a private, TLS-enabled MySQL service and an HTTPS ingress separately.
+# This file binds the API to loopback only; configure a trusted ingress explicitly.
+x-service: &service
+  image: ${APP_IMAGE:?set an immutable image reference including @sha256 digest}
+  env_file: ${PRODUCTION_ENV_FILE:?set an absolute protected production env file}
+  environment:
+    APP_ENV: production
+    HTTP_HOST: 0.0.0.0
+    RUN_MIGRATIONS: "false"
+  user: "65532:65532"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: [/tmp:size=16m,noexec,nosuid]
+  mem_limit: 512m
+  cpus: 2
+  pids_limit: 128
+  restart: unless-stopped
+  stop_grace_period: 15s
+  volumes:
+    - ${SECURITY_FILES_DIR:?set a directory with the CA and password blocklist}:/run/security:ro
+services:
+  api:
+    <<: *service
+    command: [serve-production]
+    ports: ["127.0.0.1:3001:3001"]
+  worker:
+    <<: *service
+    command: [worker]
