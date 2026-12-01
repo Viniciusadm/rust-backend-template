@@ -39,7 +39,9 @@ pub async fn migrate(db: &DatabaseConnection) -> Result<(), DbErr> {
                 tokio::time::sleep(LOCK_RETRY).await;
             }
             if !locked {
-                return Err(DbErr::Migration("timed out waiting for the migration lock".into()));
+                return Err(DbErr::Migration(
+                    "timed out waiting for the migration lock".into(),
+                ));
             }
             let result = Migrator::up(db, None).await;
             let released = sqlx::query("SELECT RELEASE_LOCK(?)")
@@ -69,7 +71,9 @@ pub async fn migrate(db: &DatabaseConnection) -> Result<(), DbErr> {
                 tokio::time::sleep(LOCK_RETRY).await;
             }
             if !locked {
-                return Err(DbErr::Migration("timed out waiting for the migration lock".into()));
+                return Err(DbErr::Migration(
+                    "timed out waiting for the migration lock".into(),
+                ));
             }
             let result = Migrator::up(db, None).await;
             let released = sqlx::query("SELECT pg_advisory_unlock($1)")
