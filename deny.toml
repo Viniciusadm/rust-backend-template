@@ -6,7 +6,7 @@ yanked = "deny"
 # No permanent advisory exceptions. Any future exception needs owner, reason and expiry.
 [licenses]
 confidence-threshold = 0.95
-allow = ["0BSD", "MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "CC0-1.0", "MPL-2.0", "OpenSSL", "CDLA-Permissive-2.0"]
+allow = ["0BSD", "MIT", "Apache-2.0", "BSL-1.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "CC0-1.0", "MPL-2.0", "OpenSSL", "CDLA-Permissive-2.0"]
 [licenses.private]
 ignore = true
 [bans]
