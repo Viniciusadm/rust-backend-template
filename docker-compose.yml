@@ -6,7 +6,9 @@ x-app: &app
   environment: &environment
     APP_ENV: local
     HTTP_HOST: 0.0.0.0
-    DB_HOST: db
+    DB_CONNECTION: ${COMPOSE_DB_CONNECTION:-mysql}
+    DB_HOST: ${COMPOSE_DB_HOST:-db}
+    DB_PORT: ${COMPOSE_DB_PORT:-3306}
     DB_DATABASE: {{crate_name}}
     DB_USERNAME: app
     DB_PASSWORD: local-development-only
@@ -14,6 +16,10 @@ x-app: &app
     SMTP_HOST: mailpit
     SMTP_PORT: "1025"
     SMTP_TLS: "false"
+    CACHE_STORE: ${COMPOSE_CACHE_STORE:-database}
+    REDIS_HOST: redis
+    REDIS_PORT: "6379"
+    REDIS_TLS: "false"
   depends_on:
     db:
       condition: service_healthy
@@ -39,6 +45,24 @@ services:
       interval: 5s
       timeout: 5s
       retries: 30
+  postgres:
+    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    profiles: [postgres]
+    environment:
+      POSTGRES_DB: {{crate_name}}
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: local-development-only
+    ports: ["127.0.0.1:5432:5432"]
+    volumes: [pg_data:/var/lib/postgresql/data]
+    healthcheck:
+      test: [CMD, pg_isready, -U, app]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+  redis:
+    image: redis:8.2-alpine@sha256:da23c2478319ceb4903857d77a2fd7aa5137d9e9d4c8165dafbacedac6403e95
+    ports: ["127.0.0.1:6379:6379"]
+    command: [redis-server, --save, "", --appendonly, "no"]
   mailpit:
     image: axllent/mailpit:v1.27@sha256:e22dce5b36f93c77082e204a3942fb6b283b7896e057458400a4c88344c3df68
     ports: ["127.0.0.1:8025:8025", "127.0.0.1:1025:1025"]
@@ -57,3 +81,4 @@ services:
         condition: service_started
 volumes:
   db_data:
+  pg_data:

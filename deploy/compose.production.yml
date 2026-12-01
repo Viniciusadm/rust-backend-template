@@ -1,5 +1,6 @@
-# Provide a private, TLS-enabled MySQL service and an HTTPS ingress separately.
+# Provide a private, TLS-enabled MySQL or PostgreSQL service (DB_CONNECTION=mysql|pgsql) and an HTTPS ingress separately.
 # This file binds the API to loopback only; configure a trusted ingress explicitly.
+# Set CACHE_STORE=database or redis (TLS + password) in the env file; containers are read-only, so file needs a writable volume.
 x-service: &service
   image: ${APP_IMAGE:?set an immutable image reference including @sha256 digest}
   env_file: ${PRODUCTION_ENV_FILE:?set an absolute protected production env file}

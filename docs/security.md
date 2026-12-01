@@ -24,7 +24,8 @@ volumetric denial-of-service protection.
 - Email addresses are ASCII, normalized to lowercase as an explicit product
   convention, limited to 254 bytes, with a 64-byte local part. Internationalized
   addresses need a separately designed policy. Verification proves possession;
-  syntax validation does not. Database uniqueness uses the existing MySQL collation.
+  syntax validation does not. Database uniqueness relies on this lowercase normalization,
+  so it behaves the same on MySQL (case-insensitive collation) and PostgreSQL.
 - Passwords are unmodified Unicode strings of 15–128 characters, at most 512 bytes.
   A curated offline SHA-256 password blocklist is mandatory in production; keep
   it current. The small built-in list is only a development floor. Obtain the
@@ -37,7 +38,7 @@ volumetric denial-of-service protection.
   subject, session, activation time and token purpose. Clock tolerance is 5 seconds.
   A previous signing key supports planned rotation. Do not keep it after compromise.
 - Every protected request checks the session, user status, email verification and
-  security version in MySQL. New requests fail after a committed revocation.
+  security version in the database. New requests fail after a committed revocation.
   Already admitted/in-flight work is not automatically rolled back.
 - Sessions expire after 30 days or 7 days of inactivity. Access/refresh update activity.
   Refresh tokens are random 256-bit secrets; only SHA-256 digests are stored.
@@ -140,8 +141,8 @@ business controls. UUIDs are identifiers, not permissions.
   limits, bot controls and volumetric attacks. Avoid permanent account lockouts.
 - A shared global API limit (GLOBAL_RATE_LIMIT_MAX, default 600/minute) runs before
   creating per-client buckets, bounding new bucket growth. Tune it for expected
-  traffic. The ingress still needs limits before requests reach MySQL.
-- MySQL-backed limits share state across replicas; unavailable storage fails closed.
+  traffic. The ingress still needs limits before requests reach the database.
+- Database-backed limits share state across replicas; unavailable storage fails closed.
   Keys are secret-prefixed digests; changing the signing secret resets the buckets.
   Development without a database has a bounded 10,000-entry in-memory limiter.
 - A 429 includes Retry-After: 60 as conservative client guidance, not exact reset
@@ -153,14 +154,16 @@ business controls. UUIDs are identifiers, not permissions.
   forwarded headers and direct access to the backend must be blocked by networking.
 - Requests to protected/auth routes without peer identity fail closed. When
   embedding the router, install ConnectInfo as the supplied executable does.
-- MySQL connection acquisition is 3s, SELECT execution limit 5s and InnoDB lock wait
-  5s. Configure server/network timeouts too. Writes remain transactional but are
+- Database connection acquisition is 3s. MySQL sessions use a 5s SELECT execution
+  limit and 5s InnoDB lock wait; PostgreSQL sessions use a 5s statement_timeout and
+  5s lock_timeout. Configure server/network timeouts too. Writes remain transactional but are
   not automatically undone by an HTTP timeout after commit.
 
-## MySQL, migrations and containers
+## Database, migrations and containers
 
-Production config enforces verified MySQL TLS identity, a password and a non-root
-user. Set DB_TLS_CA when using a private CA and ensure DB_HOST matches its certificate.
+`DB_CONNECTION` selects MySQL (`mysql`) or PostgreSQL (`pgsql`). Production config
+enforces verified TLS identity (MySQL `VerifyIdentity`, PostgreSQL `verify-full`),
+a password and a user other than `root`/`postgres`. Set DB_TLS_CA when using a private CA and ensure DB_HOST matches its certificate.
 Create a migration account with schema permissions and a runtime account with only
 SELECT/INSERT/UPDATE/DELETE on the application tables. Do not grant FILE, PROCESS,
 GRANT OPTION, global privileges, CREATE or ALTER to runtime. Execute `app migrate`
@@ -180,7 +183,7 @@ Use a trusted HTTPS ingress; HSTS is emitted only in production and must not be
 used to justify accepting cleartext credentials at a public listener.
 
 The local Compose is explicitly not production: it contains public development
-passwords, permits plaintext MySQL/SMTP locally and exposes Mailpit on loopback.
+passwords, permits plaintext database/SMTP connections locally and exposes Mailpit on loopback.
 
 ## Mail delivery and cleanup
 
@@ -241,7 +244,8 @@ must not become a second source of credential or personal-data leakage.
 
 ## Verification and release gates
 
-CI tests the generated application, including disposable MySQL/Mailpit services and
+CI tests the generated application against disposable MySQL and PostgreSQL (a job
+matrix), Redis and Mailpit services, including
 concurrency/security contracts. The test-only database account needs permission to
 create/drop isolated schemas for SMTP and key-rotation tests; runtime credentials
 must never have those permissions. cargo-deny checks advisories, licenses and sources;

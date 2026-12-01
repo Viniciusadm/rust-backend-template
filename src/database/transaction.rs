@@ -1,3 +1,1 @@
-use sqlx::{MySql, Transaction};
-
-pub type DatabaseTransaction<'a> = Transaction<'a, MySql>;
+pub use sea_orm::DatabaseTransaction;

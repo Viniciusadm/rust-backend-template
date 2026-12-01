@@ -1,7 +1,7 @@
 <!-- {% comment %} -->
 # rust-backend-template
 
-A [cargo-generate](https://github.com/cargo-generate/cargo-generate) template for Rust HTTP backends with a hexagonal (ports and adapters) layout: a pure domain, use cases that reach I/O only through traits, and concrete adapters (axum, sqlx with MySQL, JWT, Argon2) wired at the edges. It ships with one working slice, user registration and login.
+A [cargo-generate](https://github.com/cargo-generate/cargo-generate) template for Rust HTTP backends with a hexagonal (ports and adapters) layout: a pure domain, use cases that reach I/O only through traits, and concrete adapters (axum, SeaORM over sqlx with MySQL or PostgreSQL, JWT, Argon2) wired at the edges. It ships with one working slice, user registration and login.
 
 ## Generate a project
 
@@ -17,13 +17,13 @@ cargo generate --git https://github.com/Viniciusadm/rust-backend-template.git --
 <!-- {{ "--" }}>
 # {{project-name}}
 
-Rust HTTP backend generated from [rust-backend-template](https://github.com/Viniciusadm/rust-backend-template), with a hexagonal (ports and adapters) layout: a pure domain, use cases that reach I/O only through traits, and concrete adapters (axum, sqlx with MySQL, JWT, Argon2) wired at the edges.
+Rust HTTP backend generated from [rust-backend-template](https://github.com/Viniciusadm/rust-backend-template), with a hexagonal (ports and adapters) layout: a pure domain, use cases that reach I/O only through traits, and concrete adapters (axum, SeaORM over sqlx with MySQL or PostgreSQL, JWT, Argon2) wired at the edges.
 <!-- -->
 
 ## Requirements
 
 - Rust **1.94+** (edition 2024)
-- MySQL 8.4
+- MySQL 8.4 or PostgreSQL 16+ (chosen at runtime with `DB_CONNECTION`)
 - SMTP relay for verification/recovery; Mailpit is included for local development
 
 ## First run
@@ -50,7 +50,13 @@ to `/api/v1/auth/verification/confirm` before login. The frontend account pages 
 mail links are integration points, not pages implemented by this API. For local
 API-only testing, copy the token from the link fragment into the confirmation JSON.
 
-To run the API and worker outside Docker (with MySQL and Mailpit already running):
+To use PostgreSQL in the local stack instead of MySQL:
+
+```bash
+COMPOSE_DB_CONNECTION=pgsql COMPOSE_DB_HOST=postgres COMPOSE_DB_PORT=5432 docker compose --profile postgres up --build
+```
+
+To run the API and worker outside Docker (with the database and Mailpit already running):
 
 ```bash
 cargo run --locked -- serve
@@ -86,7 +92,7 @@ symbols; use `CARGO_PROFILE_DEV_DEBUG=2 cargo build` for variable inspection.
 
 The runtime uses a pinned non-root distroless image without a shell or package
 manager, and defaults to `app serve-production`, which requires
-`APP_ENV=production`, strong secrets, a password blocklist, verified MySQL TLS,
+`APP_ENV=production`, strong secrets, a password blocklist, verified database TLS,
 SMTP TLS and separate migrations. Use [the production Compose example](deploy/compose.production.yml)
 with an immutable image, a protected production environment and your HTTPS ingress.
 Run `app migrate` separately with migration credentials; runtime accounts should
@@ -97,6 +103,62 @@ Use `docker system df` to inspect Docker usage and `docker builder prune` to rem
 unused build cache across projects. `cargo clean` removes only local build
 artifacts. Cache pruning makes the next build slower.
 
+## Database
+
+Persistence goes through [SeaORM](https://www.sea-ql.org/SeaORM/), so the same
+binary runs on MySQL or PostgreSQL. `DB_CONNECTION` picks the driver at startup,
+like Laravel's `DB_CONNECTION`:
+
+| `DB_CONNECTION` | Driver | Default `DB_PORT` | Production rules |
+| --- | --- | --- | --- |
+| `mysql` (default) | MySQL 8 | 3306 | Non-`root` user, password, `DB_TLS=true` (`VerifyIdentity`). |
+| `pgsql` | PostgreSQL | 5432 | Non-`postgres` user, password, `DB_TLS=true` (`verify-full`). |
+
+- Entities live in [`src/infrastructure/entities`](src/infrastructure/entities), one
+  file per table. Repositories use the query builder, never raw SQL, so no query is
+  tied to a dialect.
+- Timestamps are computed in Rust (`database::now()`, UTC, microsecond precision)
+  and bound as parameters; the code never calls database clock functions.
+- Migrations are Rust code in [`src/database/migrations`](src/database/migrations),
+  applied by `app migrate` (or `RUN_MIGRATIONS=true` locally) and tracked in the
+  `seaql_migrations` table. To add one, create `mNNNN_description.rs` there and
+  append it to `Migrator::migrations()`.
+- Projects generated before this change tracked plain SQL migrations in
+  `_sqlx_migrations`; this version starts from an empty database.
+
+## Cache
+
+`state.cache` is a Laravel-style cache facade. Handlers never know which backend is
+behind it; `CACHE_STORE` in the environment picks it:
+
+| `CACHE_STORE` | Backend | Notes |
+| --- | --- | --- |
+| `file` (local default) | One file per key under `CACHE_PATH` | Atomic writes; `increment` is atomic only within one process. Needs a writable volume in containers. |
+| `database` | Table `cache_entries` in the configured database (migration `m0003_cache`) | Expired rows are purged by the worker maintenance loop. |
+| `redis` | `REDIS_*` settings | Production requires `REDIS_PASSWORD` and `REDIS_TLS=true`. `flush` deletes only keys under `CACHE_PREFIX`. |
+| `array` | In-process memory | Tests only; rejected in production. |
+
+```rust
+use std::time::Duration;
+
+let profile = state
+    .cache
+    .remember("users:42:profile", Duration::from_secs(300), || async {
+        load_profile(42).await
+    })
+    .await?;
+
+state.cache.put("feature:beta", &true, Duration::from_secs(60)).await?;
+let beta: Option<bool> = state.cache.get("feature:beta").await?;
+state.cache.increment("stats:logins", 1).await?;
+state.cache.forget("users:42:profile").await?;
+```
+
+Also available: `get_or`, `has`, `forever`, `add`, `pull`, `decrement`,
+`remember_forever` and `flush`. Values are any `Serialize`/`DeserializeOwned` type,
+stored as JSON. Backend failures surface as `AppError::Unavailable` without leaking
+details. Driver contract tests: `TEST_DATABASE_URL=... TEST_REDIS_PORT=6379 cargo test --test cache_backends -- --ignored`.
+
 ## Architecture
 
 Dependencies point inward: `api` depends on `application`, which depends on `domain`. `infrastructure` implements the traits (ports) declared in `application`, and handlers build their use case per request.
@@ -105,8 +167,9 @@ Dependencies point inward: `api` depends on `application`, which depends on `dom
 | --- | --- |
 | [`src/domain`](src/domain) | Pure types and rules, with no axum, sqlx or serde: value objects (`DomainId`, `Email`, `NonEmptyString`, `UtcDateTime`) and the `User` entity. |
 | [`src/application`](src/application) | Use cases and ports. `auth` declares `UserRepository`, `PasswordHasher`, `TokenIssuer` and `TokenVerifier`, and `AuthUseCases` is generic over them. |
-| [`src/infrastructure`](src/infrastructure) | Adapters that implement the ports: `Argon2PasswordHasher`, `JwtTokenService` and `MySqlUserRepository` with its row mapper. |
-| [`src/database`](src/database) | Connection pool and transactions. |
+| [`src/infrastructure`](src/infrastructure) | Adapters that implement the ports: `Argon2PasswordHasher`, `JwtTokenService` and `SqlUserRepository` with its row mapper, plus the SeaORM entities. |
+| [`src/database`](src/database) | Connection (MySQL or PostgreSQL), migrations and the UTC clock. |
+| [`src/cache`](src/cache) | `Cache` facade and the `array`, `file`, `database` and `redis` stores, selected by `cache::connect` from `CACHE_STORE`. |
 | [`src/config`](src/config) | `AppConfig::from_env()`. |
 | [`src/errors`](src/errors) | `AppError`, the single error type, with stable codes. |
 | [`src/api`](src/api) | HTTP layer: `AppState` (only the pool and the JWT secret), DTOs, the `AuthenticatedUser` extractor and the routes. |
@@ -124,7 +187,7 @@ A new feature (for example `products`) repeats the same layers:
 
 1. Application: `src/application/products/` with `ports.rs` (the `ProductRepository` trait), `commands.rs` (input and output DTOs), `use_cases.rs` (`ProductUseCases<R>`) and `mod.rs`; register it in `src/application/mod.rs`.
 2. Domain: `src/domain/products/` with its entities; new value objects go in `src/domain/value_objects.rs`.
-3. Infrastructure: `src/infrastructure/repositories/mysql_products.rs` implements the trait, with row conversion in `mapper.rs`.
+3. Infrastructure: a migration `src/database/migrations/mNNNN_create_products.rs` registered in `Migrator`, an entity `src/infrastructure/entities/products.rs`, and `src/infrastructure/repositories/products.rs` implementing the trait with the query builder, with conversion to the domain in `mapper.rs`.
 4. API: `src/api/routes/v1/products.rs` with `router()` and the handlers, merged in `src/api/routes/v1/mod.rs`; request DTOs in `src/api/dto/products.rs` with `From<Request> for Command`.
 5. Tests: `tests/products_use_cases.rs` with fakes of the ports, following `tests/auth_use_cases.rs`.
 
@@ -136,12 +199,13 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-Database contracts run only against an explicitly supplied **disposable** MySQL 8
-schema and local Mailpit. The test account must be allowed to create/drop isolated
+Database contracts run only against an explicitly supplied **disposable** MySQL 8 or
+PostgreSQL database and local Mailpit; CI runs them against both. The test account must be allowed to create/drop isolated
 test schemas for mail and key-rotation tests. Never use production credentials:
 
 ```bash
-TEST_DATABASE_URL=mysql://test:test@127.0.0.1:3306/disposable TEST_SMTP_PORT=1025 TEST_MAILPIT_PORT=8025 cargo test --locked --test security_mysql -- --ignored
+TEST_DATABASE_URL=mysql://test:test@127.0.0.1:3306/disposable TEST_SMTP_PORT=1025 TEST_MAILPIT_PORT=8025 cargo test --locked --test security_db -- --ignored
+TEST_DATABASE_URL=postgres://test:test@127.0.0.1:5432/disposable TEST_SMTP_PORT=1025 TEST_MAILPIT_PORT=8025 cargo test --locked --test security_db -- --ignored
 ```
 
 CI runs both suites, dependency policy checks, secret/container scans and SBOM

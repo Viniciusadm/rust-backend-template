@@ -7,7 +7,7 @@ pub fn router() -> Router<AppState> {
 }
 async fn ready(State(s): State<AppState>) -> StatusCode {
     match s.db {
-        Some(db) if sqlx::query("SELECT 1").execute(&db).await.is_ok() => StatusCode::OK,
+        Some(db) if db.ping().await.is_ok() => StatusCode::OK,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     }
 }

@@ -15,7 +15,8 @@ import urllib.request
 image = sys.argv[1]
 db = urllib.parse.urlsplit(os.environ["TEST_DATABASE_URL"])
 if db.hostname not in ("127.0.0.1", "localhost"):
-    raise SystemExit("smoke tests require a loopback disposable MySQL database")
+    raise SystemExit("smoke tests require a loopback disposable MySQL or PostgreSQL database")
+connection, default_port = {"mysql": ("mysql", 3306), "postgres": ("pgsql", 5432), "postgresql": ("pgsql", 5432)}[db.scheme]
 with socket.socket() as sock:
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
@@ -23,7 +24,7 @@ env = {
     "APP_ENV": "test", "HTTP_HOST": "127.0.0.1", "HTTP_PORT": str(port),
     "JWT_SECRET": secrets.token_urlsafe(32),
     "DATA_ENCRYPTION_KEY": base64.b64encode(secrets.token_bytes(32)).decode(),
-    "DB_HOST": db.hostname, "DB_PORT": str(db.port or 3306),
+    "DB_CONNECTION": connection, "DB_HOST": db.hostname, "DB_PORT": str(db.port or default_port),
     "DB_DATABASE": db.path.lstrip("/"), "DB_USERNAME": urllib.parse.unquote(db.username or ""),
     "DB_PASSWORD": urllib.parse.unquote(db.password or ""), "DB_TLS": "false",
     "RUN_MIGRATIONS": "false", "AUTH_RATE_LIMIT_MAX": "100",

@@ -1,12 +1,22 @@
 //! Durable encrypted mail intents. Account lookup happens off the HTTP request path.
 use super::crypto::{Vault, random_token, token_hash};
+use super::entities::{
+    account_tokens, auth_rate_limits, auth_sessions, cache_entries, mail_outbox, users,
+};
 pub use crate::application::auth::MailJob;
+use crate::database::now;
 use crate::{config::SmtpConfig, errors::AppError};
 use lettre::{
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
     transport::smtp::authentication::Credentials,
 };
-use sqlx::{MySqlPool, Row};
+use sea_orm::{
+    ActiveValue::Set,
+    ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
+    sea_query::{Expr, ExprTrait, LockBehavior, LockType},
+};
+use time::Duration;
 #[derive(Clone)]
 pub struct Mailer {
     transport: AsyncSmtpTransport<Tokio1Executor>,
@@ -52,20 +62,31 @@ impl Mailer {
 /// Process one intent under a DB lock. At-least-once delivery; retries may invalidate
 /// a previous link. No plaintext bearer credential is persisted in the outbox.
 pub async fn deliver_one(
-    pool: &MySqlPool,
+    db: &DatabaseConnection,
     vault: &Vault,
     mailer: &Mailer,
     public_url: &str,
 ) -> Result<bool, AppError> {
-    let mut tx = pool.begin().await?;
-    let row=sqlx::query("SELECT id,payload,attempts FROM mail_outbox WHERE available_at<=UTC_TIMESTAMP(6) AND attempts<8 ORDER BY available_at LIMIT 1 FOR UPDATE SKIP LOCKED").fetch_optional(&mut *tx).await?;
-    let Some(row) = row else { return Ok(false) };
-    let id: String = row.try_get("id")?;
-    let payload: Vec<u8> = row.try_get("payload")?;
-    let decoded = vault.open("mail-outbox", &payload).and_then(|bytes| {
-        serde_json::from_slice::<MailJob>(&bytes)
-            .map_err(|_| AppError::Internal("invalid mail job".into()))
-    });
+    let tx = db.begin().await?;
+    let intent = mail_outbox::Entity::find()
+        .filter(mail_outbox::Column::AvailableAt.lte(now()))
+        .filter(mail_outbox::Column::Attempts.lt(8))
+        .order_by_asc(mail_outbox::Column::AvailableAt)
+        .limit(1)
+        .lock_with_behavior(LockType::Update, LockBehavior::SkipLocked)
+        .one(&tx)
+        .await?;
+    let Some(intent) = intent else {
+        return Ok(false);
+    };
+    let id = intent.id.clone();
+    let delete_intent = mail_outbox::Entity::delete_by_id(id.clone());
+    let decoded = vault
+        .open("mail-outbox", &intent.payload)
+        .and_then(|bytes| {
+            serde_json::from_slice::<MailJob>(&bytes)
+                .map_err(|_| AppError::Internal("invalid mail job".into()))
+        });
     let job = match decoded {
         Ok(job)
             if matches!(
@@ -76,9 +97,10 @@ pub async fn deliver_one(
             job
         }
         _ => {
-            sqlx::query("UPDATE mail_outbox SET attempts=8 WHERE id=?")
-                .bind(&id)
-                .execute(&mut *tx)
+            mail_outbox::Entity::update_many()
+                .col_expr(mail_outbox::Column::Attempts, Expr::value(8))
+                .filter(mail_outbox::Column::Id.eq(&id))
+                .exec(&tx)
                 .await?;
             tx.commit().await?;
             tracing::error!(event="mail.invalid_intent",intent_id=%id);
@@ -87,38 +109,23 @@ pub async fn deliver_one(
     };
     let mut token_record = None;
     let body = if matches!(job.purpose.as_str(), "verify" | "reset" | "change") {
-        let user = if job.purpose == "change" {
-            sqlx::query("SELECT id,security_version,email,email_verified_at FROM users WHERE id=? AND is_active=TRUE FOR UPDATE").bind(&job.user_id).fetch_optional(&mut *tx).await?
+        let lookup = users::Entity::find().filter(users::Column::IsActive.eq(true));
+        let lookup = if job.purpose == "change" {
+            lookup.filter(users::Column::Id.eq(job.user_id.clone().unwrap_or_default()))
         } else {
-            sqlx::query("SELECT id,security_version,email,email_verified_at FROM users WHERE email=? AND is_active=TRUE FOR UPDATE").bind(&job.email).fetch_optional(&mut *tx).await?
+            lookup.filter(users::Column::Email.eq(&job.email))
         };
-        let Some(user) = user else {
-            sqlx::query("DELETE FROM mail_outbox WHERE id=?")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+        let Some(user) = lookup.lock_exclusive().one(&tx).await? else {
+            delete_intent.exec(&tx).await?;
             tx.commit().await?;
             return Ok(true);
         };
-        if job.purpose == "verify"
-            && user
-                .try_get::<Option<time::PrimitiveDateTime>, _>("email_verified_at")?
-                .is_some()
+        if (job.purpose == "verify" && user.email_verified_at.is_some())
+            || job
+                .security_version
+                .is_some_and(|v| v != user.security_version)
         {
-            sqlx::query("DELETE FROM mail_outbox WHERE id=?")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-            return Ok(true);
-        }
-        let uid: String = user.try_get("id")?;
-        let version: i64 = user.try_get("security_version")?;
-        if job.security_version.is_some_and(|v| v != version) {
-            sqlx::query("DELETE FROM mail_outbox WHERE id=?")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+            delete_intent.exec(&tx).await?;
             tx.commit().await?;
             return Ok(true);
         }
@@ -131,7 +138,7 @@ pub async fn deliver_one(
             job.purpose,
             token
         );
-        token_record = Some((uid, version, hash));
+        token_record = Some((user.id, user.security_version, hash));
         body
     } else if job.purpose == "notice" {
         "Your account security settings changed. If this was not you, contact support and secure your account immediately.".into()
@@ -139,34 +146,98 @@ pub async fn deliver_one(
         return Err(AppError::Internal("unknown mail intent".into()));
     };
     if let Err(error) = mailer.send(&job.email, body).await {
-        let attempts: i32 = row.try_get("attempts")?;
-        sqlx::query("UPDATE mail_outbox SET attempts=attempts+1,available_at=DATE_ADD(UTC_TIMESTAMP(6),INTERVAL ? SECOND) WHERE id=?").bind(30*(1i32<<attempts.min(7))).bind(&id).execute(&mut *tx).await?;
+        let delay = 30 * (1i64 << intent.attempts.clamp(0, 7));
+        mail_outbox::Entity::update_many()
+            .col_expr(
+                mail_outbox::Column::Attempts,
+                Expr::col(mail_outbox::Column::Attempts).add(1),
+            )
+            .col_expr(
+                mail_outbox::Column::AvailableAt,
+                Expr::value(now() + Duration::seconds(delay)),
+            )
+            .filter(mail_outbox::Column::Id.eq(&id))
+            .exec(&tx)
+            .await?;
         tx.commit().await?;
         return Err(error);
     }
     if let Some((uid, version, hash)) = token_record {
-        sqlx::query("DELETE FROM account_tokens WHERE user_id=? AND purpose=?")
-            .bind(&uid)
-            .bind(&job.purpose)
-            .execute(&mut *tx)
+        account_tokens::Entity::delete_many()
+            .filter(account_tokens::Column::UserId.eq(&uid))
+            .filter(account_tokens::Column::Purpose.eq(&job.purpose))
+            .exec(&tx)
             .await?;
-        sqlx::query("INSERT INTO account_tokens(token_hash,user_id,purpose,target_email,security_version,expires_at) VALUES(?,?,?,?,?,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL 15 MINUTE))").bind(hash).bind(uid).bind(&job.purpose).bind(&job.email).bind(version).execute(&mut *tx).await?;
-    }
-    sqlx::query("DELETE FROM mail_outbox WHERE id=?")
-        .bind(id)
-        .execute(&mut *tx)
+        account_tokens::Entity::insert(account_tokens::ActiveModel {
+            token_hash: Set(hash),
+            user_id: Set(uid),
+            purpose: Set(job.purpose.clone()),
+            target_email: Set(Some(job.email.clone())),
+            security_version: Set(version),
+            expires_at: Set(now() + Duration::minutes(15)),
+        })
+        .exec_without_returning(&tx)
         .await?;
+    }
+    delete_intent.exec(&tx).await?;
     tx.commit().await?;
     Ok(true)
 }
-pub async fn maintenance(pool: &MySqlPool) -> Result<(), AppError> {
-    for query in [
-        "DELETE FROM auth_rate_limits WHERE expires_at<DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 1 HOUR) LIMIT 1000",
-        "DELETE FROM account_tokens WHERE expires_at<UTC_TIMESTAMP(6) LIMIT 1000",
-        "DELETE FROM auth_sessions WHERE expires_at<UTC_TIMESTAMP(6) OR revoked_at<DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 7 DAY) LIMIT 1000",
-        "DELETE FROM mail_outbox WHERE created_at<DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 7 DAY) LIMIT 1000",
-    ] {
-        sqlx::query(query).execute(pool).await?;
+
+const MAINTENANCE_BATCH: u64 = 1000;
+
+pub async fn maintenance(db: &DatabaseConnection) -> Result<(), AppError> {
+    let now = now();
+    purge::<auth_rate_limits::Entity, _>(
+        db,
+        auth_rate_limits::Column::Bucket,
+        Condition::all().add(auth_rate_limits::Column::ExpiresAt.lt(now - Duration::hours(1))),
+    )
+    .await?;
+    purge::<account_tokens::Entity, _>(
+        db,
+        account_tokens::Column::TokenHash,
+        Condition::all().add(account_tokens::Column::ExpiresAt.lt(now)),
+    )
+    .await?;
+    purge::<auth_sessions::Entity, _>(
+        db,
+        auth_sessions::Column::Id,
+        Condition::any()
+            .add(auth_sessions::Column::ExpiresAt.lt(now))
+            .add(auth_sessions::Column::RevokedAt.lt(now - Duration::days(7))),
+    )
+    .await?;
+    purge::<mail_outbox::Entity, _>(
+        db,
+        mail_outbox::Column::Id,
+        Condition::all().add(mail_outbox::Column::CreatedAt.lt(now - Duration::days(7))),
+    )
+    .await?;
+    purge::<cache_entries::Entity, _>(
+        db,
+        cache_entries::Column::CacheKey,
+        Condition::all().add(cache_entries::Column::ExpiresAt.lt(now)),
+    )
+    .await?;
+    Ok(())
+}
+
+async fn purge<E, C>(db: &DatabaseConnection, key: C, condition: Condition) -> Result<(), AppError>
+where
+    E: EntityTrait,
+    C: ColumnTrait,
+{
+    let keys: Vec<String> = E::find()
+        .select_only()
+        .column(key)
+        .filter(condition)
+        .limit(MAINTENANCE_BATCH)
+        .into_tuple()
+        .all(db)
+        .await?;
+    if !keys.is_empty() {
+        E::delete_many().filter(key.is_in(keys)).exec(db).await?;
     }
     Ok(())
 }

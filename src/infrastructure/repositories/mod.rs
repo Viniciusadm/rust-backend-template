@@ -1,4 +1,4 @@
 mod mapper;
-pub mod mysql_users;
+pub mod users;
 
-mod mysql_security;
+mod security;

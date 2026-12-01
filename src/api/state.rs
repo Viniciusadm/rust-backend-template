@@ -1,21 +1,22 @@
 use crate::{
     api::rate_limit::RateLimiter,
     application::auth::AuthUseCases,
+    cache::Cache,
     config::AppConfig,
     errors::AppError,
     infrastructure::{
         auth::{Argon2PasswordHasher, JwtTokenService, PasswordPolicy},
         crypto::Vault,
-        repositories::mysql_users::MySqlUserRepository,
+        repositories::users::SqlUserRepository,
     },
 };
-use sqlx::MySqlPool;
+use sea_orm::DatabaseConnection;
 use std::sync::Arc;
 pub type DefaultAuthUseCases =
-    AuthUseCases<MySqlUserRepository, Argon2PasswordHasher, JwtTokenService>;
+    AuthUseCases<SqlUserRepository, Argon2PasswordHasher, JwtTokenService>;
 #[derive(Clone)]
 pub struct AppState {
-    pub db: Option<MySqlPool>,
+    pub db: Option<DatabaseConnection>,
     pub config: Arc<AppConfig>,
     pub rate_limiter: RateLimiter,
     pub read_limiter: RateLimiter,
@@ -25,9 +26,10 @@ pub struct AppState {
     pub vault: Vault,
     pub policy: PasswordPolicy,
     pub requests: Arc<tokio::sync::Semaphore>,
+    pub cache: Cache,
 }
 impl AppState {
-    pub fn configured(db: Option<MySqlPool>, config: AppConfig) -> Result<Self, AppError> {
+    pub fn configured(db: Option<DatabaseConnection>, config: AppConfig) -> Result<Self, AppError> {
         if config.jwt_secret.len() < 32 || config.encryption_key == [0; 32] {
             return Err(AppError::Configuration(
                 "load non-default secrets before creating application state".into(),
@@ -62,19 +64,24 @@ impl AppState {
             vault,
             policy,
             requests: Arc::new(tokio::sync::Semaphore::new(128)),
+            cache: Cache::memory(),
         })
     }
     pub fn with_rate_limiter(mut self, rate_limiter: RateLimiter) -> Self {
         self.rate_limiter = rate_limiter;
         self
     }
-    pub fn db(&self) -> Result<MySqlPool, AppError> {
+    pub fn with_cache(mut self, cache: Cache) -> Self {
+        self.cache = cache;
+        self
+    }
+    pub fn db(&self) -> Result<DatabaseConnection, AppError> {
         self.db
             .clone()
             .ok_or_else(|| AppError::Configuration("database unavailable".into()))
     }
-    pub fn user_repository(&self) -> Result<MySqlUserRepository, AppError> {
-        Ok(MySqlUserRepository::new(self.db()?, self.vault.clone()))
+    pub fn user_repository(&self) -> Result<SqlUserRepository, AppError> {
+        Ok(SqlUserRepository::new(self.db()?, self.vault.clone()))
     }
     pub fn auth_use_cases(&self) -> Result<DefaultAuthUseCases, AppError> {
         Ok(AuthUseCases::new(

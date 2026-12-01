@@ -12,10 +12,22 @@ jobs:
   security:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - db: mysql
+            url: mysql://root:ci-disposable-only@127.0.0.1:3306/security_ci
+          - db: postgres
+            url: postgres://postgres:ci-disposable-only@127.0.0.1:5432/security_ci
+    name: security (${{ matrix.db }})
     services:
       mailpit:
         image: axllent/mailpit:v1.27@sha256:e22dce5b36f93c77082e204a3942fb6b283b7896e057458400a4c88344c3df68
         ports: ['1025:1025', '8025:8025']
+      redis:
+        image: redis:8.2-alpine@sha256:da23c2478319ceb4903857d77a2fd7aa5137d9e9d4c8165dafbacedac6403e95
+        ports: ['6379:6379']
       mysql:
         image: mysql:8.4@sha256:8c233bad33d520a7aae1c1e619c3a9775f4a1ba2d463d692fada04ec7f40be00
         env:
@@ -25,10 +37,20 @@ jobs:
         options: >-
           --health-cmd="mysqladmin ping --silent"
           --health-interval=5s --health-timeout=5s --health-retries=30
+      postgres:
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_PASSWORD: ci-disposable-only
+          POSTGRES_DB: security_ci
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s --health-timeout=5s --health-retries=30
     env:
       TEST_SMTP_PORT: 1025
       TEST_MAILPIT_PORT: 8025
-      TEST_DATABASE_URL: mysql://root:ci-disposable-only@127.0.0.1:3306/security_ci
+      TEST_REDIS_PORT: 6379
+      TEST_DATABASE_URL: ${{ matrix.url }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -59,9 +81,12 @@ jobs:
       - name: Unit and HTTP contracts
         working-directory: ${{ runner.temp }}/ci-app
         run: cargo test --locked
-      - name: MySQL security and concurrency contracts
+      - name: Database security and concurrency contracts (${{ matrix.db }})
         working-directory: ${{ runner.temp }}/ci-app
-        run: cargo test --locked --test security_mysql -- --ignored
+        run: cargo test --locked --test security_db -- --ignored
+      - name: Cache driver contracts (${{ matrix.db }} and Redis)
+        working-directory: ${{ runner.temp }}/ci-app
+        run: cargo test --locked --test cache_backends -- --ignored
       - name: Vulnerabilities, licenses and dependency sources
         working-directory: ${{ runner.temp }}/ci-app
         run: cargo deny check

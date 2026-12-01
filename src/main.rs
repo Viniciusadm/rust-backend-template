@@ -1,7 +1,7 @@
 use {{crate_name}}::{
-    api,
+    api, cache,
     config::AppConfig,
-    database,
+    database::{self, migrations::Migrator},
     infrastructure::{
         crypto::{Vault, random_token},
         mail::{Mailer, deliver_one, maintenance},
@@ -9,6 +9,7 @@ use {{crate_name}}::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
+use sea_orm_migration::MigratorTrait;
 
 use std::{net::SocketAddr, time::Duration};
 #[tokio::main]
@@ -68,13 +69,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     if command == "migrate" {
         let pool = db.ok_or("database required")?;
-        sqlx::migrate!("./migrations").run(&pool).await?;
+        Migrator::up(&pool, None).await?;
         return Ok(());
     }
     if config.run_migrations
         && let Some(pool) = &db
     {
-        sqlx::migrate!("./migrations").run(pool).await?;
+        Migrator::up(pool, None).await?;
     }
     let mailer = config.smtp.as_ref().map(Mailer::new).transpose()?;
     if command == "worker" {
@@ -96,7 +97,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             message = "verification and recovery mail require SMTP; no credentials are logged"
         );
     }
-    let state = api::state::AppState::configured(db, config.clone())?;
+    let cache = cache::connect(&config.cache, db.as_ref()).await?;
+    let state = api::state::AppState::configured(db, config.clone())?.with_cache(cache);
     let app = api::router(state, &config.cors_origins);
     let listener = tokio::net::TcpListener::bind(config.http_addr()).await?;
     tracing::info!(event="server.started",address=%config.http_addr());
@@ -108,7 +110,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     .await?;
     Ok(())
 }
-async fn mail_loop(pool: sqlx::MySqlPool, vault: Vault, mailer: Mailer, url: String) {
+async fn mail_loop(pool: sea_orm::DatabaseConnection, vault: Vault, mailer: Mailer, url: String) {
     let mut ticks = 0u32;
     loop {
         tokio::select! {_ = shutdown()=>break,_=async{match deliver_one(&pool,&vault,&mailer,&url).await{Ok(true)=>{},Ok(false)=>tokio::time::sleep(Duration::from_secs(1)).await,Err(_)=>{tracing::error!(event="mail.delivery_failed");tokio::time::sleep(Duration::from_secs(5)).await;}}}=>{}}

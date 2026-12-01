@@ -117,6 +117,37 @@ impl From<sqlx::Error> for AppError {
     }
 }
 
+impl From<sea_orm::DbErr> for AppError {
+    fn from(value: sea_orm::DbErr) -> Self {
+        use sea_orm::{DbErr, RuntimeErr};
+        let sqlx_error = match &value {
+            DbErr::Conn(RuntimeErr::SqlxError(error))
+            | DbErr::Exec(RuntimeErr::SqlxError(error))
+            | DbErr::Query(RuntimeErr::SqlxError(error)) => Some(error.as_ref()),
+            _ => None,
+        };
+        tracing::error!(
+            event = "database.error",
+            code = ?sqlx_error.and_then(|e| e.as_database_error()).and_then(|e| e.code())
+        );
+        let unavailable = matches!(value, DbErr::ConnectionAcquire(_) | DbErr::Conn(_))
+            || matches!(
+                sqlx_error,
+                Some(
+                    sqlx::Error::PoolTimedOut
+                        | sqlx::Error::PoolClosed
+                        | sqlx::Error::Io(_)
+                        | sqlx::Error::Tls(_)
+                )
+            );
+        if unavailable {
+            Self::Unavailable("database unavailable".into())
+        } else {
+            Self::Persistence("database operation failed".into())
+        }
+    }
+}
+
 impl From<crate::domain::DomainValidationError> for AppError {
     fn from(value: crate::domain::DomainValidationError) -> Self {
         Self::Validation(value.to_string())

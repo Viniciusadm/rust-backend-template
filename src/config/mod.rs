@@ -9,8 +9,14 @@ use std::{
 };
 use url::Url;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatabaseDriver {
+    MySql,
+    Postgres,
+}
 #[derive(Clone)]
 pub struct DatabaseConfig {
+    pub driver: DatabaseDriver,
     pub host: String,
     pub port: u16,
     pub database: String,
@@ -28,6 +34,39 @@ pub struct SmtpConfig {
     pub password: String,
     pub from: String,
     pub tls: bool,
+}
+#[derive(Clone)]
+pub struct RedisConfig {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub database: i64,
+    pub tls: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheStoreKind {
+    Array,
+    File,
+    Database,
+    Redis,
+}
+#[derive(Clone)]
+pub struct CacheConfig {
+    pub store: CacheStoreKind,
+    pub prefix: String,
+    pub path: String,
+    pub redis: Option<RedisConfig>,
+}
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            store: CacheStoreKind::Array,
+            prefix: String::new(),
+            path: "storage/cache".into(),
+            redis: None,
+        }
+    }
 }
 #[derive(Clone)]
 pub struct AppConfig {
@@ -51,6 +90,7 @@ pub struct AppConfig {
     pub password_blocklist: Option<String>,
     pub hash_concurrency: usize,
     pub global_rate_limit_max: u32,
+    pub cache: CacheConfig,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigError(String);
@@ -156,17 +196,24 @@ impl AppConfig {
         }
         let database = match v.get("DB_DATABASE").filter(|s| !s.is_empty()) {
             Some(name) => {
+                let (driver, default_port, superuser) =
+                    match v.get("DB_CONNECTION").map(String::as_str) {
+                        None | Some("mysql") => (DatabaseDriver::MySql, 3306, "root"),
+                        Some("pgsql") => (DatabaseDriver::Postgres, 5432, "postgres"),
+                        Some(_) => return Err(err("DB_CONNECTION must be mysql or pgsql")),
+                    };
                 let username = get("DB_USERNAME", "app");
                 let password = get("DB_PASSWORD", "");
                 let tls = boolean(v, "DB_TLS", production)?;
-                if production && (username == "root" || password.is_empty() || !tls) {
+                if production && (username == superuser || password.is_empty() || !tls) {
                     return Err(err(
-                        "production requires a non-root database user, password and verified TLS",
+                        "production requires a non-superuser database user, password and verified TLS",
                     ));
                 }
                 Some(DatabaseConfig {
+                    driver,
                     host: get("DB_HOST", "127.0.0.1"),
-                    port: number(v, "DB_PORT", 3306, 1, 65535)?,
+                    port: number(v, "DB_PORT", default_port, 1, 65535)?,
                     database: name.clone(),
                     username,
                     password,
@@ -203,6 +250,7 @@ impl AppConfig {
                 "production SMTP requires TLS, credentials and a sender",
             ));
         }
+        let cache = cache_config(v, production, database.is_some())?;
         let password_blocklist = v.get("PASSWORD_BLOCKLIST_FILE").cloned();
         if production && password_blocklist.is_none() {
             return Err(err("PASSWORD_BLOCKLIST_FILE is required in production"));
@@ -236,11 +284,70 @@ impl AppConfig {
             password_blocklist,
             hash_concurrency: number(v, "HASH_CONCURRENCY", 2, 1, 8)?,
             global_rate_limit_max: number(v, "GLOBAL_RATE_LIMIT_MAX", 600, 60, 60000)?,
+            cache,
         })
     }
     pub fn http_addr(&self) -> SocketAddr {
         SocketAddr::new(self.host, self.port)
     }
+}
+fn cache_config(
+    v: &HashMap<String, String>,
+    production: bool,
+    has_database: bool,
+) -> Result<CacheConfig, ConfigError> {
+    let store = match v.get("CACHE_STORE").map(String::as_str) {
+        Some("array") if !production => CacheStoreKind::Array,
+        Some("array") => return Err(err("CACHE_STORE=array is not allowed in production")),
+        Some("file") => CacheStoreKind::File,
+        Some("database") => CacheStoreKind::Database,
+        Some("redis") => CacheStoreKind::Redis,
+        None if production => return Err(err("CACHE_STORE is required in production")),
+        None => CacheStoreKind::File,
+        Some(_) => return Err(err("CACHE_STORE must be array, file, database or redis")),
+    };
+    if store == CacheStoreKind::Database && !has_database {
+        return Err(err("CACHE_STORE=database requires DB_DATABASE"));
+    }
+    let prefix = v.get("CACHE_PREFIX").cloned().unwrap_or_default();
+    if prefix.len() > 64 || prefix.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(err("invalid CACHE_PREFIX"));
+    }
+    let path = v
+        .get("CACHE_PATH")
+        .cloned()
+        .unwrap_or_else(|| "storage/cache".into());
+    if store == CacheStoreKind::File && path.trim().is_empty() {
+        return Err(err("CACHE_PATH must not be empty"));
+    }
+    let redis = if store == CacheStoreKind::Redis {
+        let config = RedisConfig {
+            host: v
+                .get("REDIS_HOST")
+                .cloned()
+                .unwrap_or_else(|| "127.0.0.1".into()),
+            port: number(v, "REDIS_PORT", 6379, 1, 65535)?,
+            username: v.get("REDIS_USERNAME").cloned().unwrap_or_default(),
+            password: v.get("REDIS_PASSWORD").cloned().unwrap_or_default(),
+            database: number(v, "REDIS_DB", 0, 0, 15)?,
+            tls: boolean(v, "REDIS_TLS", production)?,
+        };
+        if config.host.is_empty() {
+            return Err(err("REDIS_HOST must not be empty"));
+        }
+        if production && (config.password.is_empty() || !config.tls) {
+            return Err(err("production Redis requires a password and TLS"));
+        }
+        Some(config)
+    } else {
+        None
+    };
+    Ok(CacheConfig {
+        store,
+        prefix,
+        path,
+        redis,
+    })
 }
 fn err(s: &str) -> ConfigError {
     ConfigError(s.to_owned())
@@ -311,6 +418,7 @@ impl Default for AppConfig {
             password_blocklist: None,
             hash_concurrency: 2,
             global_rate_limit_max: 600,
+            cache: CacheConfig::default(),
         }
     }
 }
@@ -370,6 +478,7 @@ mod tests {
             ("SMTP_PASSWORD", "smtp-test-only-password"),
             ("SMTP_FROM", "security@example.com"),
             ("PASSWORD_BLOCKLIST_FILE", "/run/security/passwords.sha256"),
+            ("CACHE_STORE", "database"),
         ] {
             v.insert(k.into(), value.into());
         }
@@ -384,10 +493,78 @@ mod tests {
             ("PUBLIC_URL", "http://frontend.example"),
             ("TRUSTED_PROXIES", "0.0.0.0/0"),
             ("AUTH_RATE_LIMIT_MAX", "0"),
+            ("CACHE_STORE", "array"),
+            ("CACHE_STORE", "redis"),
         ] {
             let mut invalid = v.clone();
             invalid.insert(k.into(), value.into());
             assert!(AppConfig::parse(&invalid).is_err(), "accepted unsafe {k}");
         }
+    }
+    #[test]
+    fn cache_defaults_to_file_locally() {
+        let config = AppConfig::parse(&values()).unwrap();
+        assert_eq!(config.cache.store, CacheStoreKind::File);
+        assert_eq!(config.cache.path, "storage/cache");
+    }
+    #[test]
+    fn cache_rejects_unknown_driver_and_missing_database() {
+        let mut v = values();
+        v.insert("CACHE_STORE".into(), "memcached".into());
+        assert!(AppConfig::parse(&v).is_err());
+        v.insert("CACHE_STORE".into(), "database".into());
+        assert!(AppConfig::parse(&v).is_err());
+        v.insert("DB_DATABASE".into(), "app".into());
+        assert!(AppConfig::parse(&v).is_ok());
+    }
+    #[test]
+    fn cache_redis_reads_connection_settings() {
+        let mut v = values();
+        v.insert("CACHE_STORE".into(), "redis".into());
+        v.insert("REDIS_PORT".into(), "6380".into());
+        v.insert("REDIS_DB".into(), "2".into());
+        let config = AppConfig::parse(&v).unwrap();
+        let redis = config.cache.redis.unwrap();
+        assert_eq!((redis.port, redis.database, redis.tls), (6380, 2, false));
+        v.insert("REDIS_DB".into(), "99".into());
+        assert!(AppConfig::parse(&v).is_err());
+    }
+    #[test]
+    fn database_driver_defaults_to_mysql_and_accepts_pgsql() {
+        let mut v = values();
+        v.insert("DB_DATABASE".into(), "app".into());
+        let config = AppConfig::parse(&v).unwrap().database.unwrap();
+        assert_eq!((config.driver, config.port), (DatabaseDriver::MySql, 3306));
+        v.insert("DB_CONNECTION".into(), "pgsql".into());
+        let config = AppConfig::parse(&v).unwrap().database.unwrap();
+        assert_eq!(
+            (config.driver, config.port),
+            (DatabaseDriver::Postgres, 5432)
+        );
+        v.insert("DB_CONNECTION".into(), "sqlite".into());
+        assert!(AppConfig::parse(&v).is_err());
+    }
+    #[test]
+    fn production_rejects_the_postgres_superuser() {
+        let mut v = values();
+        for (k, value) in [
+            ("APP_ENV", "production"),
+            ("PUBLIC_URL", "https://frontend.example"),
+            ("DB_CONNECTION", "pgsql"),
+            ("DB_DATABASE", "app"),
+            ("DB_USERNAME", "app_runtime"),
+            ("DB_PASSWORD", "test-only-db-password"),
+            ("SMTP_HOST", "smtp.example.com"),
+            ("SMTP_USERNAME", "smtp-user"),
+            ("SMTP_PASSWORD", "smtp-test-only-password"),
+            ("SMTP_FROM", "security@example.com"),
+            ("PASSWORD_BLOCKLIST_FILE", "/run/security/passwords.sha256"),
+            ("CACHE_STORE", "database"),
+        ] {
+            v.insert(k.into(), value.into());
+        }
+        assert!(AppConfig::parse(&v).is_ok());
+        v.insert("DB_USERNAME".into(), "postgres".into());
+        assert!(AppConfig::parse(&v).is_err());
     }
 }

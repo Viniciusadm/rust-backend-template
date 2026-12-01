@@ -1,4 +1,5 @@
 use super::state::AppState;
+use crate::{database::now, infrastructure::entities::auth_rate_limits};
 use crate::{errors::AppError, infrastructure::crypto::token_hash};
 use axum::{
     extract::{ConnectInfo, Request, State},
@@ -6,7 +7,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use ipnet::IpNet;
-use sqlx::{MySqlPool, Row};
+use sea_orm::{
+    ActiveValue::Set,
+    ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, TransactionTrait,
+    sea_query::{Expr, OnConflict},
+};
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
@@ -14,6 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 const CAPACITY: usize = 10_000;
+const MAX_HITS: i32 = 1_000_000;
 #[derive(Clone)]
 pub struct RateLimiter {
     max_requests: u32,
@@ -53,24 +59,51 @@ impl RateLimiter {
         }
         Ok(())
     }
-    pub async fn check(&self, pool: Option<&MySqlPool>, key: &str) -> Result<(), AppError> {
+    pub async fn check(&self, db: Option<&DatabaseConnection>, key: &str) -> Result<(), AppError> {
         let key = token_hash(key);
-        if let Some(pool) = pool {
-            let mut tx = pool.begin().await?;
-            sqlx::query("INSERT INTO auth_rate_limits(bucket,hits,expires_at) VALUES(?,1,DATE_ADD(UTC_TIMESTAMP(6),INTERVAL ? SECOND)) ON DUPLICATE KEY UPDATE hits=IF(expires_at<=UTC_TIMESTAMP(6),1,LEAST(hits+1,1000000)),expires_at=IF(expires_at<=UTC_TIMESTAMP(6),VALUES(expires_at),expires_at)").bind(&key).bind(self.window.as_secs()).execute(&mut *tx).await?;
-            let count: u32 = sqlx::query("SELECT hits FROM auth_rate_limits WHERE bucket=?")
-                .bind(&key)
-                .fetch_one(&mut *tx)
-                .await?
-                .try_get("hits")?;
-            tx.commit().await?;
-            if count > self.max_requests {
-                return Err(too_many());
-            }
-            Ok(())
+        let Some(db) = db else {
+            return self.local(&key);
+        };
+        let window = time::Duration::try_from(self.window)
+            .map_err(|_| AppError::Internal("invalid rate limit window".into()))?;
+        let now = now();
+        let tx = db.begin().await?;
+        auth_rate_limits::Entity::insert(auth_rate_limits::ActiveModel {
+            bucket: Set(key.clone()),
+            hits: Set(0),
+            expires_at: Set(now + window),
+        })
+        .on_conflict(
+            OnConflict::column(auth_rate_limits::Column::Bucket)
+                .do_nothing_on([auth_rate_limits::Column::Bucket])
+                .to_owned(),
+        )
+        .exec_without_returning(&tx)
+        .await?;
+        let bucket = auth_rate_limits::Entity::find_by_id(key.clone())
+            .lock_exclusive()
+            .one(&tx)
+            .await?
+            .ok_or_else(|| AppError::Persistence("database operation failed".into()))?;
+        let (hits, expires_at) = if bucket.expires_at <= now {
+            (1, now + window)
         } else {
-            self.local(&key)
+            (
+                bucket.hits.saturating_add(1).min(MAX_HITS),
+                bucket.expires_at,
+            )
+        };
+        auth_rate_limits::Entity::update_many()
+            .col_expr(auth_rate_limits::Column::Hits, Expr::value(hits))
+            .col_expr(auth_rate_limits::Column::ExpiresAt, Expr::value(expires_at))
+            .filter(auth_rate_limits::Column::Bucket.eq(key))
+            .exec(&tx)
+            .await?;
+        tx.commit().await?;
+        if u32::try_from(hits).unwrap_or(u32::MAX) > self.max_requests {
+            return Err(too_many());
         }
+        Ok(())
     }
 }
 fn too_many() -> AppError {
