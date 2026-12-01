@@ -1,7 +1,6 @@
 use super::{CacheStore, add_counter, encode, parse_counter, unavailable};
-use crate::errors::AppError;
+use crate::{application::auth::tokens::sha256_hex, errors::AppError};
 use async_trait::async_trait;
-use sha2::{Digest, Sha256};
 use std::{
     io::ErrorKind,
     path::PathBuf,
@@ -27,7 +26,7 @@ impl FileStore {
     }
 
     fn path(&self, key: &str) -> PathBuf {
-        let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
+        let digest = sha256_hex(key.as_bytes());
         self.root.join(&digest[..2]).join(&digest)
     }
 
