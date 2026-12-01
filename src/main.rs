@@ -1,7 +1,7 @@
 use {{crate_name}}::{
     api, cache,
     config::AppConfig,
-    database::{self, migrations::Migrator},
+    database,
     infrastructure::{
         crypto::{Vault, random_token},
         mail::{Mailer, deliver_one, maintenance},
@@ -9,7 +9,6 @@ use {{crate_name}}::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use sea_orm_migration::MigratorTrait;
 
 use std::{net::SocketAddr, time::Duration};
 #[tokio::main]
@@ -69,13 +68,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     if command == "migrate" {
         let pool = db.ok_or("database required")?;
-        Migrator::up(&pool, None).await?;
+        database::migrations::migrate(&pool).await?;
         return Ok(());
     }
     if config.run_migrations
         && let Some(pool) = &db
     {
-        Migrator::up(pool, None).await?;
+        database::migrations::migrate(pool).await?;
     }
     let mailer = config.smtp.as_ref().map(Mailer::new).transpose()?;
     if command == "worker" {

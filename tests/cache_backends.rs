@@ -1,11 +1,10 @@
 use {{crate_name}}::{
     cache::{Cache, DatabaseStore, RedisStore},
     config::RedisConfig,
-    database::migrations::Migrator,
+    database::migrations::migrate,
 };
 
 use sea_orm::Database;
-use sea_orm_migration::MigratorTrait;
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 
@@ -96,7 +95,7 @@ async fn database_store_honours_contract() {
     let url =
         std::env::var("TEST_DATABASE_URL").expect("set TEST_DATABASE_URL to a disposable database");
     let pool = Database::connect(url).await.unwrap();
-    Migrator::up(&pool, None).await.unwrap();
+    migrate(&pool).await.unwrap();
     let prefix = unique_prefix();
     let other = Cache::new(Arc::new(DatabaseStore::new(pool.clone())), unique_prefix());
     other.forever("survivor", &1).await.unwrap();

@@ -2,7 +2,7 @@
 use {{crate_name}}::{
     api::{self, rate_limit::RateLimiter, state::AppState},
     application::auth::*,
-    database::{migrations::Migrator, now},
+    database::{migrations::migrate, now},
     errors::AppError,
     infrastructure::{
         auth::{Argon2PasswordHasher, JwtTokenService, PasswordPolicy},
@@ -24,7 +24,6 @@ use sea_orm::{
     QueryFilter,
     sea_query::{Expr, ExprTrait},
 };
-use sea_orm_migration::MigratorTrait;
 use std::time::Duration;
 use tower::ServiceExt;
 const SECRET: &str = "mysql-test-secret-at-least-thirty-two-bytes";
@@ -47,7 +46,7 @@ fn use_cases(db: &DatabaseConnection, vault: Vault) -> (SqlUserRepository, Auth)
 }
 async fn fixture() -> (DatabaseConnection, SqlUserRepository, Auth) {
     let db = Database::connect(database_url()).await.unwrap();
-    Migrator::up(&db, None).await.unwrap();
+    migrate(&db).await.unwrap();
     let (repo, auth) = use_cases(&db, Vault::new(&[7; 32]));
     (db, repo, auth)
 }
@@ -61,7 +60,7 @@ async fn create_schema(prefix: &str) -> (DatabaseConnection, DatabaseConnection,
     let mut url = url::Url::parse(&database_url()).unwrap();
     url.set_path(&schema);
     let db = Database::connect(url.as_str()).await.unwrap();
-    Migrator::up(&db, None).await.unwrap();
+    migrate(&db).await.unwrap();
     (root, db, schema)
 }
 async fn drop_schema(root: DatabaseConnection, db: DatabaseConnection, schema: &str) {
