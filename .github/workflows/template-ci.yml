@@ -44,7 +44,7 @@ jobs:
         run: |
           cargo generate --path . --name ci-app --destination "$RUNNER_TEMP" --silent
           cargo generate-lockfile --manifest-path "$RUNNER_TEMP/ci-app/Cargo.toml"
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: ${{ runner.temp }}/ci-app
       - name: Require a committed dependency lockfile
