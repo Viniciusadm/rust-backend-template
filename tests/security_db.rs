@@ -337,8 +337,8 @@ async fn mfa_requires_confirmation_and_prevents_code_replay() {
         .unwrap()
         .unwrap();
     let url = auth.begin_mfa(&p, PASSWORD).await.unwrap();
-    let totp = totp_rs::TOTP::from_url(url).unwrap();
-    let code = totp.generate_current().unwrap();
+    let totp = totp_rs::Totp::from_url(url).unwrap();
+    let code = totp.generate_current().to_string();
     let recovery = auth.confirm_mfa(&p, PASSWORD, &code).await.unwrap();
     assert_eq!(recovery.len(), 10);
     assert!(
@@ -439,10 +439,10 @@ async fn reset_tokens_expire_bind_purpose_and_require_existing_mfa() {
         .begin_mfa(&p, "another unique long password 99!")
         .await
         .unwrap();
-    let code = totp_rs::TOTP::from_url(url)
+    let code = totp_rs::Totp::from_url(url)
         .unwrap()
         .generate_current()
-        .unwrap();
+        .to_string();
     let codes = auth
         .confirm_mfa(&p, "another unique long password 99!", &code)
         .await
@@ -688,10 +688,10 @@ async fn data_key_rotation_rewraps_persisted_mfa_and_mail() {
         .unwrap()
         .unwrap();
     let url = auth.begin_mfa(&p, PASSWORD).await.unwrap();
-    let code = totp_rs::TOTP::from_url(url)
+    let code = totp_rs::Totp::from_url(url)
         .unwrap()
         .generate_current()
-        .unwrap();
+        .to_string();
     auth.confirm_mfa(&p, PASSWORD, &code).await.unwrap();
     let before = user(&db, &uid).await.mfa_secret.unwrap();
     let new = Vault::with_previous(&[8; 32], Some(&[7; 32]));

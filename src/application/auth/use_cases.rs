@@ -7,7 +7,7 @@ use crate::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use std::sync::Arc;
 use subtle::ConstantTimeEq;
-use totp_rs::{Algorithm, TOTP};
+use totp_rs::{Algorithm, Builder, Totp};
 
 pub struct AuthUseCases<R, H, T> {
     users: R,
@@ -294,17 +294,17 @@ where
             )?)
             .await
     }
-    fn totp(&self, uid: &str, secret: Vec<u8>) -> Result<TOTP, AppError> {
-        TOTP::new(
-            Algorithm::SHA1,
-            6,
-            1,
-            30,
-            secret,
-            Some(self.issuer.clone()),
-            uid.into(),
-        )
-        .map_err(|_| AppError::Internal("invalid MFA configuration".into()))
+    fn totp(&self, uid: &str, secret: Vec<u8>) -> Result<Totp, AppError> {
+        Builder::new()
+            .with_algorithm(Algorithm::SHA1)
+            .with_digits(6)
+            .with_skew(1)
+            .with_step_duration(30)
+            .with_secret(secret)
+            .with_issuer(Some(self.issuer.clone()))
+            .with_account_name(uid)
+            .build()
+            .map_err(|_| AppError::Internal("invalid MFA configuration".into()))
     }
     fn totp_step(&self, uid: &str, secret: &[u8], code: &str) -> Result<Option<i64>, AppError> {
         if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
@@ -315,6 +315,7 @@ where
         for step in [now, now - 1, now + 1] {
             if bool::from(
                 totp.generate((step * 30) as u64)
+                    .to_string()
                     .as_bytes()
                     .ct_eq(code.as_bytes()),
             ) {
@@ -359,7 +360,9 @@ where
         {
             return Err(AppError::Conflict("MFA already enabled".into()));
         }
-        Ok(self.totp(&p.user_id, secret)?.get_url())
+        self.totp(&p.user_id, secret)?
+            .to_url()
+            .map_err(|_| AppError::Internal("invalid MFA configuration".into()))
     }
     pub async fn confirm_mfa(
         &self,
