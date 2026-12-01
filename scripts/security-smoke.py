@@ -27,7 +27,7 @@ env = {
     "DB_CONNECTION": connection, "DB_HOST": db.hostname, "DB_PORT": str(db.port or default_port),
     "DB_DATABASE": db.path.lstrip("/"), "DB_USERNAME": urllib.parse.unquote(db.username or ""),
     "DB_PASSWORD": urllib.parse.unquote(db.password or ""), "DB_TLS": "false",
-    "RUN_MIGRATIONS": "false", "AUTH_RATE_LIMIT_MAX": "100",
+    "RUN_MIGRATIONS": "false", "AUTH_RATE_LIMIT_MAX": "100", "CACHE_STORE": "database",
 }
 args = ["docker", "run", "--rm", "-d", "--network", "host", "--read-only",
         "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
