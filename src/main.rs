@@ -5,6 +5,7 @@ use {{crate_name}}::{
     infrastructure::{
         crypto::{Vault, random_token},
         mail::{Mailer, deliver_one, maintenance},
+        realtime::{self, RealtimeHub},
     },
 };
 
@@ -97,7 +98,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         );
     }
     let cache = cache::connect(&config.cache, db.as_ref()).await?;
-    let state = api::state::AppState::configured(db, config.clone())?.with_cache(cache);
+    let hub = RealtimeHub::new(
+        config.realtime.max_connections,
+        config.realtime.max_connections_per_user,
+    );
+    let publisher = realtime::connect(&config, hub.clone()).await?;
+    let state = api::state::AppState::configured(db, config.clone())?
+        .with_cache(cache)
+        .with_realtime(hub.clone(), publisher);
     let app = api::router(state, &config.cors_origins);
     let listener = tokio::net::TcpListener::bind(config.http_addr()).await?;
     tracing::info!(event="server.started",address=%config.http_addr());
@@ -105,8 +113,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown())
+    .with_graceful_shutdown({
+        let hub = hub.clone();
+        async move {
+            shutdown().await;
+            hub.shutdown();
+        }
+    })
     .await?;
+    hub.shutdown();
+    hub.drain(Duration::from_secs(5)).await;
     Ok(())
 }
 async fn mail_loop(pool: sea_orm::DatabaseConnection, vault: Vault, mailer: Mailer, url: String) {

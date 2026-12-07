@@ -6,7 +6,7 @@ mod redis;
 pub use database::DatabaseStore;
 pub use file::FileStore;
 pub use memory::ArrayStore;
-pub use redis::RedisStore;
+pub use redis::{RedisStore, client as redis_client};
 
 use crate::{
     config::{CacheConfig, CacheStoreKind},

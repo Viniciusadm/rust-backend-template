@@ -72,7 +72,8 @@ volumetric denial-of-service protection.
 
 All `/api/v1/auth/*` mutations use POST and JSON. The API accepts credentials only
 through the Authorization Bearer header or the explicit POST refresh/action fields;
-cookies and query parameters are never treated as credentials.
+cookies and query parameters are never treated as credentials. The only exception
+is the single-use WebSocket ticket described below.
 
 - `/auth/register`: display_name, email, password → 202.
 - `/auth/login`: email, password, optional mfa_code → access_token, refresh_token,
@@ -94,6 +95,35 @@ cookies and query parameters are never treated as credentials.
 
 Paths above are prefixed with `/api/v1`. MFA codes cannot be reused for two
 operations in the same step. Use the next step or a fresh recovery code.
+
+## WebSocket
+
+Browsers cannot send an Authorization header during a WebSocket handshake, so the
+socket uses a short-lived ticket instead of the access token:
+
+1. `POST /api/v1/ws/ticket` with the Bearer access token returns `ticket` and
+   `expires_in` (30 seconds).
+2. The client opens `GET /api/v1/ws?ticket=...`. The ticket is stored only as a
+   SHA-256 digest in the cache, is bound to the user and session, and is consumed
+   on first use, so a leaked or logged URL cannot be replayed. Use `wss://` in
+   production. With several replicas, `CACHE_STORE` must be shared (database or
+   redis) for a ticket issued by one replica to be redeemed on another.
+
+The handshake goes through the same Origin allowlist as every other route, which
+blocks cross-site WebSocket hijacking; browser frontends must be listed in
+`CORS_ORIGINS`. Each socket rechecks its session every `WS_SESSION_RECHECK_SECONDS`
+and closes with 1008 after logout, revocation, a password change or deactivation.
+Frames and messages above `WS_MAX_MESSAGE_BYTES`, binary frames and unknown message
+types close the socket. Each socket accepts at most 50 messages per 10 seconds.
+Open sockets are capped per process (`WS_MAX_CONNECTIONS`) and per user
+(`WS_MAX_CONNECTIONS_PER_USER`), are closed after `WS_IDLE_TIMEOUT_SECONDS`
+without client traffic, and receive a 1001 close frame on graceful shutdown.
+Ingress idle timeouts must be longer than a third of `WS_IDLE_TIMEOUT_SECONDS`,
+which is the server ping interval.
+
+Messages published through `RealtimePublisher` go only to sockets of the target
+user. Never put data in a message that the recipient could not read through the
+HTTP API, and authorize the target user in the use case before publishing.
 
 ## Browser, mobile and integration clients
 
@@ -131,7 +161,9 @@ business controls. UUIDs are identifiers, not permissions.
 ## Limits, proxy and network assumptions
 
 - JSON bodies: 16 KiB, including chunked bodies; unknown DTO fields are rejected.
-- HTTP processing: 10 seconds, with 128 in-flight requests per process. Configure
+- HTTP processing: 10 seconds, with 128 in-flight requests per process. Upgraded
+  WebSocket connections leave that budget after the handshake and are bounded by
+  the separate `WS_MAX_CONNECTIONS` limit. Configure
   ingress header/body/read/idle deadlines and connection limits too; a handler
   timeout cannot limit slow clients which never finish sending headers.
 - Password hashing: default 2 concurrent tasks, no unbounded hash queue.

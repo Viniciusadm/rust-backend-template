@@ -159,6 +159,42 @@ Also available: `get_or`, `has`, `forever`, `add`, `pull`, `decrement`,
 stored as JSON. Backend failures surface as `AppError::Unavailable` without leaking
 details. Driver contract tests: `TEST_DATABASE_URL=... TEST_REDIS_PORT=6379 cargo test --test cache_backends -- --ignored`.
 
+## Realtime (WebSocket)
+
+Authenticated clients can keep a WebSocket open to receive server-pushed messages:
+
+```text
+POST /api/v1/ws/ticket            Authorization: Bearer <access_token>
+  -> {"ticket": "...", "expires_in": 30}
+GET  /api/v1/ws?ticket=<ticket>   (WebSocket upgrade, single use)
+```
+
+Messages are JSON objects `{"type": "...", "payload": ...}`. The example protocol
+answers `{"type":"ping"}` with `pong` and `{"type":"echo","payload":...}` with the
+same payload. Use cases push to every open socket of a user through the
+`RealtimePublisher` port in `state.publisher`:
+
+```rust
+use crate::application::realtime::RealtimeMessage;
+
+state
+    .publisher
+    .publish(&user_id, RealtimeMessage::new("order.updated", serde_json::json!({"id": id})))
+    .await?;
+```
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `REALTIME_DRIVER` | `memory` | `memory` delivers within one process; `redis` fans out through Redis pub/sub across replicas and requires `CACHE_STORE=redis`. |
+| `WS_MAX_CONNECTIONS` | `1000` | Open sockets per process. |
+| `WS_MAX_CONNECTIONS_PER_USER` | `5` | Open sockets per user and process. |
+| `WS_MAX_MESSAGE_BYTES` | `16384` | Largest accepted frame or message. |
+| `WS_SESSION_RECHECK_SECONDS` | `60` | How often a socket revalidates its session. |
+| `WS_IDLE_TIMEOUT_SECONDS` | `120` | Close after this long without client traffic; the server pings every third of it. |
+
+Security details are in [docs/security.md](docs/security.md#websocket). Tests:
+`cargo test --test realtime`, plus `TEST_DATABASE_URL=... TEST_REDIS_PORT=6379 cargo test --test realtime -- --ignored`.
+
 ## Architecture
 
 Dependencies point inward: `api` depends on `application`, which depends on `domain`. `infrastructure` implements the traits (ports) declared in `application`, and handlers build their use case per request.
@@ -166,13 +202,13 @@ Dependencies point inward: `api` depends on `application`, which depends on `dom
 | Path | What it is |
 | --- | --- |
 | [`src/domain`](src/domain) | Pure types and rules, with no axum, sqlx or serde: value objects (`DomainId`, `Email`, `NonEmptyString`, `UtcDateTime`) and the `User` entity. |
-| [`src/application`](src/application) | Use cases and ports. `auth` declares `UserRepository`, `PasswordHasher`, `TokenIssuer` and `TokenVerifier`, and `AuthUseCases` is generic over them. |
-| [`src/infrastructure`](src/infrastructure) | Adapters that implement the ports: `Argon2PasswordHasher`, `JwtTokenService` and `SqlUserRepository` with its row mapper, plus the SeaORM entities. |
+| [`src/application`](src/application) | Use cases and ports. `auth` declares `UserRepository`, `PasswordHasher`, `TokenIssuer` and `TokenVerifier`, and `AuthUseCases` is generic over them. `realtime` declares `RealtimePublisher`. |
+| [`src/infrastructure`](src/infrastructure) | Adapters that implement the ports: `Argon2PasswordHasher`, `JwtTokenService` and `SqlUserRepository` with its row mapper, plus the SeaORM entities, and `realtime` (connection hub, WebSocket tickets, in-memory and Redis publishers). |
 | [`src/database`](src/database) | Connection (MySQL or PostgreSQL), migrations and the UTC clock. |
 | [`src/cache`](src/cache) | `Cache` facade and the `array`, `file`, `database` and `redis` stores, selected by `cache::connect` from `CACHE_STORE`. |
 | [`src/config`](src/config) | `AppConfig::from_env()`. |
 | [`src/errors`](src/errors) | `AppError`, the single error type, with stable codes. |
-| [`src/api`](src/api) | HTTP layer: `AppState` (only the pool and the JWT secret), DTOs, the `AuthenticatedUser` extractor and the routes. |
+| [`src/api`](src/api) | HTTP layer: `AppState` (database pool, config, limiters, token and crypto services, cache and realtime hub), DTOs, the `AuthenticatedUser` extractor and the routes. |
 
 Rules the layout follows:
 

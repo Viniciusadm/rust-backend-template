@@ -1,12 +1,13 @@
 use crate::{
     api::rate_limit::RateLimiter,
-    application::auth::AuthUseCases,
+    application::{auth::AuthUseCases, realtime::RealtimePublisher},
     cache::Cache,
     config::AppConfig,
     errors::AppError,
     infrastructure::{
         auth::{Argon2PasswordHasher, JwtTokenService, PasswordPolicy},
         crypto::Vault,
+        realtime::{LocalPublisher, RealtimeHub},
         repositories::users::SqlUserRepository,
     },
 };
@@ -27,6 +28,8 @@ pub struct AppState {
     pub policy: PasswordPolicy,
     pub requests: Arc<tokio::sync::Semaphore>,
     pub cache: Cache,
+    pub realtime: RealtimeHub,
+    pub publisher: Arc<dyn RealtimePublisher>,
 }
 impl AppState {
     pub fn configured(db: Option<DatabaseConnection>, config: AppConfig) -> Result<Self, AppError> {
@@ -47,6 +50,11 @@ impl AppState {
         );
         let policy = PasswordPolicy::load(config.password_blocklist.as_deref())?;
         let passwords = Argon2PasswordHasher::new(config.hash_concurrency)?;
+        let realtime = RealtimeHub::new(
+            config.realtime.max_connections,
+            config.realtime.max_connections_per_user,
+        );
+        let publisher: Arc<dyn RealtimePublisher> = Arc::new(LocalPublisher::new(realtime.clone()));
         Ok(Self {
             db,
             global_limiter: RateLimiter::new(
@@ -65,6 +73,8 @@ impl AppState {
             policy,
             requests: Arc::new(tokio::sync::Semaphore::new(128)),
             cache: Cache::memory(),
+            realtime,
+            publisher,
         })
     }
     pub fn with_rate_limiter(mut self, rate_limiter: RateLimiter) -> Self {
@@ -73,6 +83,15 @@ impl AppState {
     }
     pub fn with_cache(mut self, cache: Cache) -> Self {
         self.cache = cache;
+        self
+    }
+    pub fn with_realtime(
+        mut self,
+        realtime: RealtimeHub,
+        publisher: Arc<dyn RealtimePublisher>,
+    ) -> Self {
+        self.realtime = realtime;
+        self.publisher = publisher;
         self
     }
     pub fn db(&self) -> Result<DatabaseConnection, AppError> {

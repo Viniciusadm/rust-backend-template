@@ -13,33 +13,37 @@ pub struct RedisStore {
 
 impl RedisStore {
     pub async fn connect(config: &RedisConfig) -> Result<Self, AppError> {
-        let addr = if config.tls {
-            ConnectionAddr::TcpTls {
-                host: config.host.clone(),
-                port: config.port,
-                insecure: false,
-                tls_params: None,
-            }
-        } else {
-            ConnectionAddr::Tcp(config.host.clone(), config.port)
-        };
-        let mut redis = RedisConnectionInfo::default()
-            .set_db(config.database)
-            .set_protocol(ProtocolVersion::RESP2);
-        if !config.username.is_empty() {
-            redis = redis.set_username(config.username.clone());
-        }
-        if !config.password.is_empty() {
-            redis = redis.set_password(config.password.clone());
-        }
-        let info: ConnectionInfo = addr
-            .into_connection_info()
-            .map_err(unavailable)?
-            .set_redis_settings(redis);
-        let client = redis::Client::open(info).map_err(unavailable)?;
+        let client = client(config)?;
         let connection = ConnectionManager::new(client).await.map_err(unavailable)?;
         Ok(Self { connection })
     }
+}
+
+pub fn client(config: &RedisConfig) -> Result<redis::Client, AppError> {
+    let addr = if config.tls {
+        ConnectionAddr::TcpTls {
+            host: config.host.clone(),
+            port: config.port,
+            insecure: false,
+            tls_params: None,
+        }
+    } else {
+        ConnectionAddr::Tcp(config.host.clone(), config.port)
+    };
+    let mut redis = RedisConnectionInfo::default()
+        .set_db(config.database)
+        .set_protocol(ProtocolVersion::RESP2);
+    if !config.username.is_empty() {
+        redis = redis.set_username(config.username.clone());
+    }
+    if !config.password.is_empty() {
+        redis = redis.set_password(config.password.clone());
+    }
+    let info: ConnectionInfo = addr
+        .into_connection_info()
+        .map_err(unavailable)?
+        .set_redis_settings(redis);
+    redis::Client::open(info).map_err(unavailable)
 }
 
 fn expiry(ttl: Option<Duration>) -> Option<SetExpiry> {

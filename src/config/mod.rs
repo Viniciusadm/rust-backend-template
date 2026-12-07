@@ -68,6 +68,32 @@ impl Default for CacheConfig {
         }
     }
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RealtimeDriver {
+    Memory,
+    Redis,
+}
+#[derive(Debug, Clone)]
+pub struct RealtimeConfig {
+    pub driver: RealtimeDriver,
+    pub max_connections: usize,
+    pub max_connections_per_user: usize,
+    pub max_message_bytes: usize,
+    pub session_recheck_seconds: u64,
+    pub idle_timeout_seconds: u64,
+}
+impl Default for RealtimeConfig {
+    fn default() -> Self {
+        Self {
+            driver: RealtimeDriver::Memory,
+            max_connections: 1000,
+            max_connections_per_user: 5,
+            max_message_bytes: 16 * 1024,
+            session_recheck_seconds: 60,
+            idle_timeout_seconds: 120,
+        }
+    }
+}
 #[derive(Clone)]
 pub struct AppConfig {
     pub production: bool,
@@ -91,6 +117,7 @@ pub struct AppConfig {
     pub hash_concurrency: usize,
     pub global_rate_limit_max: u32,
     pub cache: CacheConfig,
+    pub realtime: RealtimeConfig,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigError(String);
@@ -251,6 +278,7 @@ impl AppConfig {
             ));
         }
         let cache = cache_config(v, production, database.is_some())?;
+        let realtime = realtime_config(v, &cache)?;
         let password_blocklist = v.get("PASSWORD_BLOCKLIST_FILE").cloned();
         if production && password_blocklist.is_none() {
             return Err(err("PASSWORD_BLOCKLIST_FILE is required in production"));
@@ -285,6 +313,7 @@ impl AppConfig {
             hash_concurrency: number(v, "HASH_CONCURRENCY", 2, 1, 8)?,
             global_rate_limit_max: number(v, "GLOBAL_RATE_LIMIT_MAX", 600, 60, 60000)?,
             cache,
+            realtime,
         })
     }
     pub fn http_addr(&self) -> SocketAddr {
@@ -347,6 +376,34 @@ fn cache_config(
         prefix,
         path,
         redis,
+    })
+}
+fn realtime_config(
+    v: &HashMap<String, String>,
+    cache: &CacheConfig,
+) -> Result<RealtimeConfig, ConfigError> {
+    let driver = match v.get("REALTIME_DRIVER").map(String::as_str) {
+        None | Some("memory") => RealtimeDriver::Memory,
+        Some("redis") => RealtimeDriver::Redis,
+        Some(_) => return Err(err("REALTIME_DRIVER must be memory or redis")),
+    };
+    if driver == RealtimeDriver::Redis && cache.redis.is_none() {
+        return Err(err("REALTIME_DRIVER=redis requires CACHE_STORE=redis"));
+    }
+    let max_connections = number(v, "WS_MAX_CONNECTIONS", 1000, 1, 100_000)?;
+    let max_connections_per_user = number(v, "WS_MAX_CONNECTIONS_PER_USER", 5, 1, 100)?;
+    if max_connections_per_user > max_connections {
+        return Err(err(
+            "WS_MAX_CONNECTIONS_PER_USER must not exceed WS_MAX_CONNECTIONS",
+        ));
+    }
+    Ok(RealtimeConfig {
+        driver,
+        max_connections,
+        max_connections_per_user,
+        max_message_bytes: number(v, "WS_MAX_MESSAGE_BYTES", 16 * 1024, 128, 1024 * 1024)?,
+        session_recheck_seconds: number(v, "WS_SESSION_RECHECK_SECONDS", 60, 5, 600)?,
+        idle_timeout_seconds: number(v, "WS_IDLE_TIMEOUT_SECONDS", 120, 10, 3600)?,
     })
 }
 fn err(s: &str) -> ConfigError {
@@ -419,6 +476,7 @@ impl Default for AppConfig {
             hash_concurrency: 2,
             global_rate_limit_max: 600,
             cache: CacheConfig::default(),
+            realtime: RealtimeConfig::default(),
         }
     }
 }
@@ -500,6 +558,35 @@ mod tests {
             invalid.insert(k.into(), value.into());
             assert!(AppConfig::parse(&invalid).is_err(), "accepted unsafe {k}");
         }
+    }
+    #[test]
+    fn realtime_defaults_to_memory_and_validates_limits() {
+        let config = AppConfig::parse(&values()).unwrap();
+        assert_eq!(config.realtime.driver, RealtimeDriver::Memory);
+        assert_eq!(config.realtime.max_connections, 1000);
+        for (k, value) in [
+            ("REALTIME_DRIVER", "kafka"),
+            ("REALTIME_DRIVER", "redis"),
+            ("WS_MAX_CONNECTIONS", "0"),
+            ("WS_MAX_MESSAGE_BYTES", "1"),
+            ("WS_SESSION_RECHECK_SECONDS", "1"),
+            ("WS_IDLE_TIMEOUT_SECONDS", "oops"),
+        ] {
+            let mut invalid = values();
+            invalid.insert(k.into(), value.into());
+            assert!(AppConfig::parse(&invalid).is_err(), "accepted {k}={value}");
+        }
+        let mut invalid = values();
+        invalid.insert("WS_MAX_CONNECTIONS".into(), "2".into());
+        invalid.insert("WS_MAX_CONNECTIONS_PER_USER".into(), "3".into());
+        assert!(AppConfig::parse(&invalid).is_err());
+        let mut redis = values();
+        redis.insert("CACHE_STORE".into(), "redis".into());
+        redis.insert("REALTIME_DRIVER".into(), "redis".into());
+        assert_eq!(
+            AppConfig::parse(&redis).unwrap().realtime.driver,
+            RealtimeDriver::Redis
+        );
     }
     #[test]
     fn cache_defaults_to_file_locally() {
