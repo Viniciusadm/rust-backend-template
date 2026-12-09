@@ -11,7 +11,7 @@ RUN --mount=type=cache,id={{project-name}}-cargo-registry,target=/usr/local/carg
     cargo build --release --locked \
     && cp target/release/{{project-name}} /app/app
 
-FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:eaa0c377a38e4c67f4192fd5fe9d24d39d51c4531613d97731537f9d33460ae4
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:4f076ea9e26eb05353ab8aa0af7c43f0f6086152a52dc30b212dbdd7147565c3
 COPY --from=build --chmod=0555 /app/app /usr/local/bin/app
 COPY --from=build /app/resources/views /usr/local/share/app/views
 USER 65532:65532
