@@ -580,8 +580,9 @@ async fn email_change_requires_a_purpose_bound_link_and_revokes_sessions() {
 #[ignore = "requires a disposable MySQL 8 or PostgreSQL database and TEST_SMTP_PORT/TEST_MAILPIT_PORT"]
 async fn mail_delivery_uses_encrypted_intents_and_real_smtp() {
     use {{crate_name}}::{
-        config::SmtpConfig,
-        infrastructure::mail::{Mailer, deliver_one},
+        config::{MailConfig, MailDriver, MailEncryption, SmtpConfig},
+        infrastructure::mail::deliver_one,
+        mail,
     };
     let (root, db, _repo, auth, schema) = isolated_fixture().await;
     let (uid, email) = register(&auth, &db).await;
@@ -593,14 +594,21 @@ async fn mail_delivery_uses_encrypted_intents_and_real_smtp() {
         .expect("TEST_MAILPIT_PORT")
         .parse()
         .unwrap();
-    let mailer = Mailer::new(&SmtpConfig {
-        host: "127.0.0.1".into(),
-        port: smtp_port,
-        username: String::new(),
-        password: String::new(),
-        from: "security@example.test".into(),
-        tls: false,
-    })
+    let mailer = mail::connect(
+        &MailConfig {
+            driver: MailDriver::Smtp,
+            smtp: Some(SmtpConfig {
+                host: "127.0.0.1".into(),
+                port: smtp_port,
+                username: String::new(),
+                password: String::new(),
+                encryption: MailEncryption::None,
+            }),
+            from_address: "security@example.test".into(),
+            ..MailConfig::default()
+        },
+        Some((db.clone(), Vault::new(&[7; 32]))),
+    )
     .unwrap();
     let vault = Vault::new(&[7; 32]);
     for _ in 0..300 {
@@ -618,32 +626,13 @@ async fn mail_delivery_uses_encrypted_intents_and_real_smtp() {
             .unwrap();
     }
     assert!(user(&db, &uid).await.email_verified_at.is_none());
-    let email_for_http = email.clone();
-    let message = tokio::task::spawn_blocking(move || {
-        use std::io::{Read, Write};
-        fn get(port: u16, path: &str) -> serde_json::Value {
-            let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            write!(
-                socket,
-                "GET {path} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-            )
-            .unwrap();
-            let mut response = String::new();
-            socket.read_to_string(&mut response).unwrap();
-            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
-        }
-        let results = get(
-            http_port,
-            &format!("/api/v1/search?query=to:{email_for_http}"),
-        );
-        let id = results["messages"][0]["ID"].as_str().unwrap();
-        get(http_port, &format!("/api/v1/message/{id}"))
-    })
-    .await
-    .unwrap();
+    let message = mailpit_message(http_port, format!("to:{email}")).await;
+    assert!(
+        message["HTML"]
+            .as_str()
+            .unwrap()
+            .contains("Verify your email address")
+    );
     let text = message["Text"].as_str().unwrap();
     let token = text
         .split("#token=")
@@ -667,7 +656,57 @@ async fn mail_delivery_uses_encrypted_intents_and_real_smtp() {
         .await
         .unwrap();
     assert!(auth.login(login(&email)).await.is_ok());
+    #[derive(serde::Serialize)]
+    struct WelcomeMail {
+        name: String,
+    }
+    impl mail::Mailable for WelcomeMail {
+        fn subject(&self) -> String {
+            "Queued welcome".into()
+        }
+        fn view(&self) -> &str {
+            "welcome"
+        }
+    }
+    mailer
+        .to(email.clone())
+        .queue(&WelcomeMail { name: "Ada".into() })
+        .await
+        .unwrap();
+    while deliver_one(&db, &vault, &mailer, "https://frontend.example")
+        .await
+        .unwrap()
+    {}
+    let queued = mailpit_message(http_port, format!("to:{email} subject:\"Queued welcome\"")).await;
+    assert!(queued["HTML"].as_str().unwrap().contains("Welcome, Ada!"));
+    assert!(queued["Text"].as_str().unwrap().contains("Welcome, Ada!"));
     drop_schema(root, db, &schema).await;
+}
+
+async fn mailpit_message(port: u16, query: String) -> serde_json::Value {
+    tokio::task::spawn_blocking(move || {
+        use std::io::{Read, Write};
+        fn get(port: u16, path: &str) -> serde_json::Value {
+            let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            write!(
+                socket,
+                "GET {path} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).unwrap();
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        }
+        let query = url::form_urlencoded::byte_serialize(query.as_bytes()).collect::<String>();
+        let results = get(port, &format!("/api/v1/search?query={query}"));
+        let id = results["messages"][0]["ID"].as_str().unwrap();
+        get(port, &format!("/api/v1/message/{id}"))
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]

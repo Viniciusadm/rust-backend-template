@@ -1,0 +1,9 @@
+{% extends "mail/layout.html" %}
+{% from "mail/components/button.html" import button %}
+{% block title %}Verify your email address{% endblock %}
+{% block content %}
+<h1 style="font-size:20px;margin:0 0 16px;">Verify your email address</h1>
+<p>Confirm this email address to activate your account.</p>
+{{ button(url, "Verify email") }}
+<p>This link expires in {{ expires_minutes }} minutes. Ignore this message if you did not request it.</p>
+{% endblock %}

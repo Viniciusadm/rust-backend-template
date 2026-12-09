@@ -10,6 +10,7 @@ use crate::{
         realtime::{LocalPublisher, RealtimeHub},
         repositories::users::SqlUserRepository,
     },
+    mail::Mailer,
 };
 use sea_orm::DatabaseConnection;
 use std::sync::Arc;
@@ -28,6 +29,7 @@ pub struct AppState {
     pub policy: PasswordPolicy,
     pub requests: Arc<tokio::sync::Semaphore>,
     pub cache: Cache,
+    pub mail: Mailer,
     pub realtime: RealtimeHub,
     pub publisher: Arc<dyn RealtimePublisher>,
 }
@@ -73,6 +75,7 @@ impl AppState {
             policy,
             requests: Arc::new(tokio::sync::Semaphore::new(128)),
             cache: Cache::memory(),
+            mail: Mailer::fake(),
             realtime,
             publisher,
         })
@@ -83,6 +86,10 @@ impl AppState {
     }
     pub fn with_cache(mut self, cache: Cache) -> Self {
         self.cache = cache;
+        self
+    }
+    pub fn with_mail(mut self, mail: Mailer) -> Self {
+        self.mail = mail;
         self
     }
     pub fn with_realtime(

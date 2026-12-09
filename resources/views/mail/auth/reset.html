@@ -1,0 +1,9 @@
+{% extends "mail/layout.html" %}
+{% from "mail/components/button.html" import button %}
+{% block title %}Reset your password{% endblock %}
+{% block content %}
+<h1 style="font-size:20px;margin:0 0 16px;">Reset your password</h1>
+<p>We received a request to reset your password.</p>
+{{ button(url, "Reset password") }}
+<p>This link expires in {{ expires_minutes }} minutes. Ignore this message if you did not request it.</p>
+{% endblock %}

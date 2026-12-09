@@ -26,14 +26,57 @@ pub struct DatabaseConfig {
     pub tls: bool,
     pub ca: Option<String>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailDriver {
+    Smtp,
+    Log,
+    Array,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MailEncryption {
+    Tls,
+    Ssl,
+    None,
+}
 #[derive(Clone)]
 pub struct SmtpConfig {
     pub host: String,
     pub port: u16,
     pub username: String,
     pub password: String,
-    pub from: String,
-    pub tls: bool,
+    pub encryption: MailEncryption,
+}
+#[derive(Clone)]
+pub struct MailConfig {
+    pub driver: MailDriver,
+    pub smtp: Option<SmtpConfig>,
+    pub from_address: String,
+    pub from_name: String,
+    pub views_path: String,
+}
+impl MailConfig {
+    pub fn from(&self) -> String {
+        if self.from_name.is_empty() {
+            self.from_address.clone()
+        } else {
+            format!(
+                "\"{}\" <{}>",
+                self.from_name.replace(['\\', '"'], ""),
+                self.from_address
+            )
+        }
+    }
+}
+impl Default for MailConfig {
+    fn default() -> Self {
+        Self {
+            driver: MailDriver::Array,
+            smtp: None,
+            from_address: "hello@example.test".into(),
+            from_name: String::new(),
+            views_path: "resources/views".into(),
+        }
+    }
 }
 #[derive(Clone)]
 pub struct RedisConfig {
@@ -111,7 +154,7 @@ pub struct AppConfig {
     pub auth_rate_limit_max: u32,
     pub auth_rate_limit_window_seconds: u64,
     pub run_migrations: bool,
-    pub smtp: Option<SmtpConfig>,
+    pub mail: MailConfig,
     pub public_url: String,
     pub password_blocklist: Option<String>,
     pub hash_concurrency: usize,
@@ -252,31 +295,7 @@ impl AppConfig {
             None if production => return Err(err("DB_DATABASE is required in production")),
             None => None,
         };
-        let smtp = match v.get("SMTP_HOST").filter(|s| !s.is_empty()) {
-            Some(host) => Some(SmtpConfig {
-                host: host.clone(),
-                port: number(v, "SMTP_PORT", 465, 1, 65535)?,
-                username: get("SMTP_USERNAME", ""),
-                password: get("SMTP_PASSWORD", ""),
-                from: get("SMTP_FROM", ""),
-                tls: boolean(v, "SMTP_TLS", true)?,
-            }),
-            None if production => {
-                return Err(err(
-                    "SMTP_HOST is required for account recovery and verification",
-                ));
-            }
-            None => None,
-        };
-        if production
-            && smtp.as_ref().is_some_and(|s| {
-                !s.tls || s.username.is_empty() || s.password.is_empty() || s.from.is_empty()
-            })
-        {
-            return Err(err(
-                "production SMTP requires TLS, credentials and a sender",
-            ));
-        }
+        let mail = mail_config(v, production)?;
         let cache = cache_config(v, production, database.is_some())?;
         let realtime = realtime_config(v, &cache)?;
         let password_blocklist = v.get("PASSWORD_BLOCKLIST_FILE").cloned();
@@ -307,7 +326,7 @@ impl AppConfig {
                 3600,
             )?,
             run_migrations,
-            smtp,
+            mail,
             public_url,
             password_blocklist,
             hash_concurrency: number(v, "HASH_CONCURRENCY", 2, 1, 8)?,
@@ -376,6 +395,94 @@ fn cache_config(
         prefix,
         path,
         redis,
+    })
+}
+fn mail_config(v: &HashMap<String, String>, production: bool) -> Result<MailConfig, ConfigError> {
+    if let Some(key) = [
+        "SMTP_HOST",
+        "SMTP_PORT",
+        "SMTP_TLS",
+        "SMTP_USERNAME",
+        "SMTP_PASSWORD",
+        "SMTP_FROM",
+    ]
+    .into_iter()
+    .find(|key| v.contains_key(*key))
+    {
+        return Err(err(&format!(
+            "{key} was replaced by MAIL_* settings (MAIL_MAILER, MAIL_HOST, MAIL_PORT, MAIL_USERNAME, MAIL_PASSWORD, MAIL_ENCRYPTION, MAIL_FROM_ADDRESS)"
+        )));
+    }
+    let driver = match v.get("MAIL_MAILER").map(String::as_str) {
+        Some("smtp") => MailDriver::Smtp,
+        Some("log" | "array") if production => {
+            return Err(err("production requires MAIL_MAILER=smtp"));
+        }
+        Some("log") => MailDriver::Log,
+        Some("array") => MailDriver::Array,
+        None if production => return Err(err("MAIL_MAILER is required in production")),
+        None => MailDriver::Log,
+        Some(_) => return Err(err("MAIL_MAILER must be smtp, log or array")),
+    };
+    let get = |k: &str| v.get(k).cloned().unwrap_or_default();
+    let smtp = if driver == MailDriver::Smtp {
+        let encryption = match v.get("MAIL_ENCRYPTION").map(String::as_str) {
+            None | Some("tls") => MailEncryption::Tls,
+            Some("ssl") => MailEncryption::Ssl,
+            Some("none") => MailEncryption::None,
+            Some(_) => return Err(err("MAIL_ENCRYPTION must be tls, ssl or none")),
+        };
+        let default_port = match encryption {
+            MailEncryption::Tls => 587,
+            MailEncryption::Ssl => 465,
+            MailEncryption::None => 25,
+        };
+        let config = SmtpConfig {
+            host: get("MAIL_HOST"),
+            port: number(v, "MAIL_PORT", default_port, 1, 65535)?,
+            username: get("MAIL_USERNAME"),
+            password: get("MAIL_PASSWORD"),
+            encryption,
+        };
+        if config.host.is_empty() {
+            return Err(err("MAIL_MAILER=smtp requires MAIL_HOST"));
+        }
+        if production
+            && (config.encryption == MailEncryption::None
+                || config.username.is_empty()
+                || config.password.is_empty())
+        {
+            return Err(err(
+                "production SMTP requires MAIL_ENCRYPTION=tls or ssl and credentials",
+            ));
+        }
+        Some(config)
+    } else {
+        None
+    };
+    let from_address = match v.get("MAIL_FROM_ADDRESS").filter(|s| !s.is_empty()) {
+        Some(address) => address.clone(),
+        None if production => return Err(err("MAIL_FROM_ADDRESS is required in production")),
+        None => "hello@example.test".into(),
+    };
+    if from_address.parse::<lettre::Address>().is_err() {
+        return Err(err("invalid MAIL_FROM_ADDRESS"));
+    }
+    let from_name = get("MAIL_FROM_NAME");
+    if from_name.len() > 128 || from_name.chars().any(char::is_control) {
+        return Err(err("invalid MAIL_FROM_NAME"));
+    }
+    let views_path = v
+        .get("MAIL_VIEWS_PATH")
+        .filter(|s| !s.trim().is_empty())
+        .cloned()
+        .unwrap_or_else(|| "resources/views".into());
+    Ok(MailConfig {
+        driver,
+        smtp,
+        from_address,
+        from_name,
+        views_path,
     })
 }
 fn realtime_config(
@@ -470,7 +577,7 @@ impl Default for AppConfig {
             auth_rate_limit_max: 10,
             auth_rate_limit_window_seconds: 60,
             run_migrations: false,
-            smtp: None,
+            mail: MailConfig::default(),
             public_url: "http://localhost:3000".into(),
             password_blocklist: None,
             hash_concurrency: 2,
@@ -531,10 +638,11 @@ mod tests {
             ("DB_DATABASE", "app"),
             ("DB_USERNAME", "app_runtime"),
             ("DB_PASSWORD", "test-only-db-password"),
-            ("SMTP_HOST", "smtp.example.com"),
-            ("SMTP_USERNAME", "smtp-user"),
-            ("SMTP_PASSWORD", "smtp-test-only-password"),
-            ("SMTP_FROM", "security@example.com"),
+            ("MAIL_MAILER", "smtp"),
+            ("MAIL_HOST", "smtp.example.com"),
+            ("MAIL_USERNAME", "smtp-user"),
+            ("MAIL_PASSWORD", "smtp-test-only-password"),
+            ("MAIL_FROM_ADDRESS", "security@example.com"),
             ("PASSWORD_BLOCKLIST_FILE", "/run/security/passwords.sha256"),
             ("CACHE_STORE", "database"),
         ] {
@@ -545,8 +653,10 @@ mod tests {
             ("DB_USERNAME", "root"),
             ("DB_PASSWORD", ""),
             ("DB_TLS", "false"),
-            ("SMTP_TLS", "false"),
-            ("SMTP_PASSWORD", ""),
+            ("MAIL_ENCRYPTION", "none"),
+            ("MAIL_PASSWORD", ""),
+            ("MAIL_MAILER", "log"),
+            ("MAIL_FROM_ADDRESS", ""),
             ("RUN_MIGRATIONS", "true"),
             ("PUBLIC_URL", "http://frontend.example"),
             ("TRUSTED_PROXIES", "0.0.0.0/0"),
@@ -641,10 +751,11 @@ mod tests {
             ("DB_DATABASE", "app"),
             ("DB_USERNAME", "app_runtime"),
             ("DB_PASSWORD", "test-only-db-password"),
-            ("SMTP_HOST", "smtp.example.com"),
-            ("SMTP_USERNAME", "smtp-user"),
-            ("SMTP_PASSWORD", "smtp-test-only-password"),
-            ("SMTP_FROM", "security@example.com"),
+            ("MAIL_MAILER", "smtp"),
+            ("MAIL_HOST", "smtp.example.com"),
+            ("MAIL_USERNAME", "smtp-user"),
+            ("MAIL_PASSWORD", "smtp-test-only-password"),
+            ("MAIL_FROM_ADDRESS", "security@example.com"),
             ("PASSWORD_BLOCKLIST_FILE", "/run/security/passwords.sha256"),
             ("CACHE_STORE", "database"),
         ] {
@@ -653,5 +764,53 @@ mod tests {
         assert!(AppConfig::parse(&v).is_ok());
         v.insert("DB_USERNAME".into(), "postgres".into());
         assert!(AppConfig::parse(&v).is_err());
+    }
+    #[test]
+    fn mail_defaults_to_log_locally() {
+        let config = AppConfig::parse(&values()).unwrap();
+        assert_eq!(config.mail.driver, MailDriver::Log);
+        assert!(config.mail.smtp.is_none());
+        assert_eq!(config.mail.from(), "hello@example.test");
+        assert_eq!(config.mail.views_path, "resources/views");
+    }
+    #[test]
+    fn mail_smtp_reads_laravel_style_settings() {
+        let mut v = values();
+        for (k, value) in [
+            ("MAIL_MAILER", "smtp"),
+            ("MAIL_HOST", "mailpit"),
+            ("MAIL_ENCRYPTION", "ssl"),
+            ("MAIL_FROM_ADDRESS", "no-reply@example.com"),
+            ("MAIL_FROM_NAME", "Example App"),
+        ] {
+            v.insert(k.into(), value.into());
+        }
+        let config = AppConfig::parse(&v).unwrap().mail;
+        let smtp = config.smtp.clone().unwrap();
+        assert_eq!((smtp.port, smtp.encryption), (465, MailEncryption::Ssl));
+        assert_eq!(config.from(), "\"Example App\" <no-reply@example.com>");
+        v.insert("MAIL_ENCRYPTION".into(), "none".into());
+        v.insert("MAIL_PORT".into(), "1025".into());
+        let smtp = AppConfig::parse(&v).unwrap().mail.smtp.unwrap();
+        assert_eq!((smtp.port, smtp.encryption), (1025, MailEncryption::None));
+    }
+    #[test]
+    fn mail_rejects_invalid_settings_and_legacy_names() {
+        for (k, value) in [
+            ("MAIL_MAILER", "sendgrid"),
+            ("MAIL_ENCRYPTION", "starttls"),
+            ("MAIL_FROM_ADDRESS", "not-an-address"),
+            ("MAIL_FROM_NAME", "line\nbreak"),
+            ("SMTP_HOST", "mailpit"),
+        ] {
+            let mut invalid = values();
+            invalid.insert("MAIL_MAILER".into(), "smtp".into());
+            invalid.insert("MAIL_HOST".into(), "mailpit".into());
+            invalid.insert(k.into(), value.into());
+            assert!(AppConfig::parse(&invalid).is_err(), "accepted {k}={value}");
+        }
+        let mut missing_host = values();
+        missing_host.insert("MAIL_MAILER".into(), "smtp".into());
+        assert!(AppConfig::parse(&missing_host).is_err());
     }
 }

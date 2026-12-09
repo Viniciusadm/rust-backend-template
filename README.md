@@ -24,7 +24,7 @@ Rust HTTP backend generated from [rust-backend-template](https://github.com/Vini
 
 - Rust **1.94+** (edition 2024)
 - MySQL 8.4 or PostgreSQL 16+ (chosen at runtime with `DB_CONNECTION`)
-- SMTP relay for verification/recovery; Mailpit is included for local development
+- Nothing extra for mail locally (`MAIL_MAILER=log` writes messages to the log); an SMTP relay in production. Mailpit is included in the local Compose stack
 
 ## First run
 
@@ -56,7 +56,8 @@ To use PostgreSQL in the local stack instead of MySQL:
 COMPOSE_DB_CONNECTION=pgsql COMPOSE_DB_HOST=postgres COMPOSE_DB_PORT=5432 docker compose --profile postgres up --build
 ```
 
-To run the API and worker outside Docker (with the database and Mailpit already running):
+To run the API and worker outside Docker (with the database already running; with the
+default `MAIL_MAILER=log` the worker prints verification links in its log):
 
 ```bash
 cargo run --locked -- serve
@@ -159,6 +160,72 @@ Also available: `get_or`, `has`, `forever`, `add`, `pull`, `decrement`,
 stored as JSON. Backend failures surface as `AppError::Unavailable` without leaking
 details. Driver contract tests: `TEST_DATABASE_URL=... TEST_REDIS_PORT=6379 cargo test --test cache_backends -- --ignored`.
 
+## Mail
+
+`state.mail` is a Laravel-style mailer. `MAIL_MAILER` picks the transport and the
+code that sends mail never changes:
+
+| `MAIL_MAILER` | Transport | Notes |
+| --- | --- | --- |
+| `log` (local default) | Writes each message (headers, text and HTML) to the app log | No service needed. Rejected in production. |
+| `smtp` | `MAIL_HOST`, `MAIL_PORT`, `MAIL_USERNAME`, `MAIL_PASSWORD`, `MAIL_ENCRYPTION` | `MAIL_ENCRYPTION` is `tls` (STARTTLS, port 587), `ssl` (implicit TLS, port 465) or `none` (local Mailpit). Production requires `tls`/`ssl` and credentials. |
+| `array` | In-process memory | Tests; rejected in production. |
+
+`MAIL_FROM_ADDRESS` and `MAIL_FROM_NAME` set the default sender. Templates are
+[minijinja](https://docs.rs/minijinja) (Jinja syntax) files under
+`MAIL_VIEWS_PATH/mail` (default [`resources/views/mail`](resources/views/mail)); the
+Docker image copies them to `/usr/local/share/app/views`. A mailable is a
+`Serialize` struct whose fields are the template variables:
+
+```rust
+use crate::mail::{Attachment, Mailable};
+
+#[derive(serde::Serialize)]
+struct WelcomeMail {
+    name: String,
+}
+
+impl Mailable for WelcomeMail {
+    fn subject(&self) -> String {
+        format!("Welcome, {}", self.name)
+    }
+
+    fn view(&self) -> &str {
+        "welcome"
+    }
+}
+
+state.mail.to(&email).send(&WelcomeMail { name }).await?;
+state
+    .mail
+    .to(&email)
+    .cc("team@example.com")
+    .bcc("audit@example.com")
+    .reply_to("support@example.com")
+    .queue(&WelcomeMail { name })
+    .await?;
+```
+
+`view` `"welcome"` renders `mail/welcome.html` and `mail/welcome.txt`; either one may
+be omitted. HTML templates are auto-escaped and can extend `mail/layout.html`.
+Optional `attachments()` and `from()` methods add files and override the sender.
+`send` delivers now; `queue` renders now and stores the message encrypted in
+`mail_outbox`, and the `worker` command delivers it with retries and backoff
+(maximum 10 MiB per queued message). The account security emails use the same
+engine with the templates in `resources/views/mail/auth`.
+
+In tests, `Mailer::fake()` records instead of sending:
+
+```rust
+let mail = Mailer::fake();
+let state = state.with_mail(mail.clone());
+// ...exercise the handler...
+assert_eq!(mail.sent_to("ada@example.com")[0].subject, "Welcome, Ada");
+```
+
+Tests: `cargo test --test mail`, plus the Mailpit round trip in
+`cargo test --test security_db -- --ignored`.
+
 ## Realtime (WebSocket)
 
 Authenticated clients can keep a WebSocket open to receive server-pushed messages:
@@ -206,9 +273,11 @@ Dependencies point inward: `api` depends on `application`, which depends on `dom
 | [`src/infrastructure`](src/infrastructure) | Adapters that implement the ports: `Argon2PasswordHasher`, `JwtTokenService` and `SqlUserRepository` with its row mapper, plus the SeaORM entities, and `realtime` (connection hub, WebSocket tickets, in-memory and Redis publishers). |
 | [`src/database`](src/database) | Connection (MySQL or PostgreSQL), migrations and the UTC clock. |
 | [`src/cache`](src/cache) | `Cache` facade and the `array`, `file`, `database` and `redis` stores, selected by `cache::connect` from `CACHE_STORE`. |
+| [`src/mail`](src/mail) | `Mailer` facade, `Mailable` trait, minijinja views and the `smtp`, `log` and `array` transports, selected by `mail::connect` from `MAIL_MAILER`. |
+| [`resources/views`](resources/views) | Mail templates. |
 | [`src/config`](src/config) | `AppConfig::from_env()`. |
 | [`src/errors`](src/errors) | `AppError`, the single error type, with stable codes. |
-| [`src/api`](src/api) | HTTP layer: `AppState` (database pool, config, limiters, token and crypto services, cache and realtime hub), DTOs, the `AuthenticatedUser` extractor and the routes. |
+| [`src/api`](src/api) | HTTP layer: `AppState` (database pool, config, limiters, token and crypto services, cache, mailer and realtime hub), DTOs, the `AuthenticatedUser` extractor and the routes. |
 
 Rules the layout follows:
 

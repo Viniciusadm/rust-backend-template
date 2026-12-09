@@ -220,8 +220,12 @@ passwords, permits plaintext database/SMTP connections locally and exposes Mailp
 ## Mail delivery and cleanup
 
 Run `app worker` as a separate process with runtime database credentials and SMTP.
-Production requires implicit TLS SMTP (normally 465), certificate validation and
-an authenticated relay configured by the operator. Mail intents are AEAD encrypted
+Production requires `MAIL_MAILER=smtp` with `MAIL_ENCRYPTION=ssl` (implicit TLS,
+normally 465) or `tls` (mandatory STARTTLS, normally 587; the session fails instead
+of downgrading), certificate validation and an authenticated relay configured by the
+operator. The `log` driver writes full messages, including single-use action links,
+to the application log; it exists for local development only and is rejected in
+production. Mail intents and queued application mail are AEAD encrypted
 with AES-256-GCM using random nonces and authenticated context. TOTP secrets are
 bound to the user's ID through AEAD associated data. Token plaintext is never
 persisted. The worker performs account lookup off the HTTP path to avoid exposing

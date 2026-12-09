@@ -1,6 +1,7 @@
 mod m0001_create_users;
 mod m0002_security;
 mod m0003_cache;
+mod m0004_mail_outbox_payload;
 
 use sea_orm_migration::{
     prelude::*,
@@ -98,6 +99,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0001_create_users::Migration),
             Box::new(m0002_security::Migration),
             Box::new(m0003_cache::Migration),
+            Box::new(m0004_mail_outbox_payload::Migration),
         ]
     }
 }

@@ -1,6 +1,7 @@
 [template]
 description = "Backend Rust — arquitetura hexagonal (axum + sqlx/mysql + jwt)"
 ignore = ["target", ".env", ".github/workflows/template-ci.yml"]
+exclude = ["resources/**/*"]
 
 [hooks]
 post = ["post.rhai"]

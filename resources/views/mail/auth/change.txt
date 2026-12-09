@@ -1,0 +1,2 @@
+Open {{ url }}
+This link expires in {{ expires_minutes }} minutes. Ignore this message if you did not request it.

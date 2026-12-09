@@ -1,0 +1,9 @@
+{% extends "mail/layout.html" %}
+{% from "mail/components/button.html" import button %}
+{% block title %}Confirm your new email address{% endblock %}
+{% block content %}
+<h1 style="font-size:20px;margin:0 0 16px;">Confirm your new email address</h1>
+<p>Confirm this address to finish changing your account email.</p>
+{{ button(url, "Confirm email") }}
+<p>This link expires in {{ expires_minutes }} minutes. Ignore this message if you did not request it.</p>
+{% endblock %}

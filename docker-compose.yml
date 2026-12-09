@@ -13,9 +13,10 @@ x-app: &app
     DB_USERNAME: app
     DB_PASSWORD: local-development-only
     DB_TLS: "false"
-    SMTP_HOST: mailpit
-    SMTP_PORT: "1025"
-    SMTP_TLS: "false"
+    MAIL_MAILER: smtp
+    MAIL_HOST: mailpit
+    MAIL_PORT: "1025"
+    MAIL_ENCRYPTION: none
     CACHE_STORE: ${COMPOSE_CACHE_STORE:-database}
     REDIS_HOST: redis
     REDIS_PORT: "6379"

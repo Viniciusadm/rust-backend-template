@@ -6,3 +6,4 @@ pub mod database;
 pub mod domain;
 pub mod errors;
 pub mod infrastructure;
+pub mod mail;

@@ -4,9 +4,10 @@ use {{crate_name}}::{
     database,
     infrastructure::{
         crypto::{Vault, random_token},
-        mail::{Mailer, deliver_one, maintenance},
+        mail::{deliver_one, maintenance},
         realtime::{self, RealtimeHub},
     },
+    mail,
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -77,25 +78,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     {
         database::migrations::migrate(pool).await?;
     }
-    let mailer = config.smtp.as_ref().map(Mailer::new).transpose()?;
+    let vault = Vault::with_previous(
+        &config.encryption_key,
+        config.previous_encryption_key.as_ref(),
+    );
+    let mailer = mail::connect(&config.mail, db.clone().map(|db| (db, vault.clone())))?;
     if command == "worker" {
         mail_loop(
             db.ok_or("database required")?,
-            Vault::with_previous(
-                &config.encryption_key,
-                config.previous_encryption_key.as_ref(),
-            ),
-            mailer.ok_or("SMTP configuration required")?,
+            vault,
+            mailer,
             config.public_url,
         )
         .await;
         return Ok(());
-    }
-    if !config.production && mailer.is_none() {
-        tracing::warn!(
-            event = "mail.worker_disabled",
-            message = "verification and recovery mail require SMTP; no credentials are logged"
-        );
     }
     let cache = cache::connect(&config.cache, db.as_ref()).await?;
     let hub = RealtimeHub::new(
@@ -105,6 +101,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let publisher = realtime::connect(&config, hub.clone()).await?;
     let state = api::state::AppState::configured(db, config.clone())?
         .with_cache(cache)
+        .with_mail(mailer)
         .with_realtime(hub.clone(), publisher);
     let app = api::router(state, &config.cors_origins);
     let listener = tokio::net::TcpListener::bind(config.http_addr()).await?;
@@ -125,7 +122,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     hub.drain(Duration::from_secs(5)).await;
     Ok(())
 }
-async fn mail_loop(pool: sea_orm::DatabaseConnection, vault: Vault, mailer: Mailer, url: String) {
+async fn mail_loop(
+    pool: sea_orm::DatabaseConnection,
+    vault: Vault,
+    mailer: mail::Mailer,
+    url: String,
+) {
     let mut ticks = 0u32;
     loop {
         tokio::select! {_ = shutdown()=>break,_=async{match deliver_one(&pool,&vault,&mailer,&url).await{Ok(true)=>{},Ok(false)=>tokio::time::sleep(Duration::from_secs(1)).await,Err(_)=>{tracing::error!(event="mail.delivery_failed");tokio::time::sleep(Duration::from_secs(5)).await;}}}=>{}}

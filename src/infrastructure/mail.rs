@@ -5,60 +5,49 @@ use super::entities::{
 };
 pub use crate::application::auth::MailJob;
 use crate::database::now;
-use crate::{config::SmtpConfig, errors::AppError};
-use lettre::{
-    AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
-    transport::smtp::authentication::Credentials,
-};
+use crate::errors::AppError;
+use crate::mail::{MailMessage, Mailable, Mailer, OUTBOX_CONTEXT};
 use sea_orm::{
     ActiveValue::Set,
     ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, QuerySelect,
     TransactionTrait,
     sea_query::{Expr, ExprTrait, LockBehavior, LockType},
 };
+use serde::{Deserialize, Serialize};
 use time::Duration;
-#[derive(Clone)]
-pub struct Mailer {
-    transport: AsyncSmtpTransport<Tokio1Executor>,
-    from: lettre::message::Mailbox,
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum OutboxPayload {
+    Message(MailMessage),
+    Security(MailJob),
 }
-impl Mailer {
-    pub fn new(c: &SmtpConfig) -> Result<Self, AppError> {
-        let builder = if c.tls {
-            AsyncSmtpTransport::<Tokio1Executor>::relay(&c.host)
-                .map_err(|_| AppError::Configuration("invalid SMTP relay".into()))?
-        } else {
-            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&c.host)
-        };
-        let mut builder = builder
-            .port(c.port)
-            .timeout(Some(std::time::Duration::from_secs(5)));
-        if !c.username.is_empty() {
-            builder = builder.credentials(Credentials::new(c.username.clone(), c.password.clone()));
+
+#[derive(Serialize)]
+struct AccountMail {
+    #[serde(skip)]
+    view: String,
+    purpose: String,
+    url: Option<String>,
+    expires_minutes: i64,
+}
+
+impl Mailable for AccountMail {
+    fn subject(&self) -> String {
+        match self.purpose.as_str() {
+            "verify" => "Verify your email address",
+            "reset" => "Reset your password",
+            "change" => "Confirm your new email address",
+            _ => "Your account security settings changed",
         }
-        let transport = builder.build();
-        let from = c
-            .from
-            .parse()
-            .map_err(|_| AppError::Configuration("invalid SMTP_FROM".into()))?;
-        Ok(Self { transport, from })
+        .into()
     }
-    async fn send(&self, email: &str, body: String) -> Result<(), AppError> {
-        let mail = Message::builder()
-            .from(self.from.clone())
-            .to(email
-                .parse()
-                .map_err(|_| AppError::Internal("invalid mail destination".into()))?)
-            .subject("Account security")
-            .body(body)
-            .map_err(|_| AppError::Internal("mail construction failed".into()))?;
-        self.transport
-            .send(mail)
-            .await
-            .map_err(|_| AppError::Unavailable("mail delivery unavailable".into()))?;
-        Ok(())
+
+    fn view(&self) -> &str {
+        &self.view
     }
 }
+
 /// Process one intent under a DB lock. At-least-once delivery; retries may invalidate
 /// a previous link. No plaintext bearer credential is persisted in the outbox.
 pub async fn deliver_one(
@@ -82,13 +71,16 @@ pub async fn deliver_one(
     let id = intent.id.clone();
     let delete_intent = mail_outbox::Entity::delete_by_id(id.clone());
     let decoded = vault
-        .open("mail-outbox", &intent.payload)
+        .open(OUTBOX_CONTEXT, &intent.payload)
         .and_then(|bytes| {
-            serde_json::from_slice::<MailJob>(&bytes)
+            serde_json::from_slice::<OutboxPayload>(&bytes)
                 .map_err(|_| AppError::Internal("invalid mail job".into()))
         });
     let job = match decoded {
-        Ok(job)
+        Ok(OutboxPayload::Message(message)) => {
+            return deliver(tx, mailer, &id, intent.attempts, &message, None).await;
+        }
+        Ok(OutboxPayload::Security(job))
             if matches!(
                 job.purpose.as_str(),
                 "verify" | "reset" | "change" | "notice"
@@ -108,7 +100,8 @@ pub async fn deliver_one(
         }
     };
     let mut token_record = None;
-    let body = if matches!(job.purpose.as_str(), "verify" | "reset" | "change") {
+    let mut url = None;
+    if matches!(job.purpose.as_str(), "verify" | "reset" | "change") {
         let lookup = users::Entity::find().filter(users::Column::IsActive.eq(true));
         let lookup = if job.purpose == "change" {
             lookup.filter(users::Column::Id.eq(job.user_id.clone().unwrap_or_default()))
@@ -132,56 +125,91 @@ pub async fn deliver_one(
         let token = random_token()?;
         let hash = token_hash(&token);
         // A fragment is not transmitted in HTTP access logs or Referer headers.
-        let body = format!(
-            "Open {}/account/{}#token={}\nThis link expires in 15 minutes. Ignore this message if you did not request it.",
+        url = Some(format!(
+            "{}/account/{}#token={}",
             public_url.trim_end_matches('/'),
             job.purpose,
             token
-        );
-        token_record = Some((user.id, user.security_version, hash));
-        body
-    } else if job.purpose == "notice" {
-        "Your account security settings changed. If this was not you, contact support and secure your account immediately.".into()
-    } else {
-        return Err(AppError::Internal("unknown mail intent".into()));
+        ));
+        token_record = Some((user.id, user.security_version, job.purpose.clone(), hash));
+    }
+    let mail = AccountMail {
+        view: format!("auth/{}", job.purpose),
+        purpose: job.purpose.clone(),
+        url,
+        expires_minutes: 15,
     };
-    if let Err(error) = mailer.send(&job.email, body).await {
-        let delay = 30 * (1i64 << intent.attempts.clamp(0, 7));
-        mail_outbox::Entity::update_many()
-            .col_expr(
-                mail_outbox::Column::Attempts,
-                Expr::col(mail_outbox::Column::Attempts).add(1),
-            )
-            .col_expr(
-                mail_outbox::Column::AvailableAt,
-                Expr::value(now() + Duration::seconds(delay)),
-            )
-            .filter(mail_outbox::Column::Id.eq(&id))
-            .exec(&tx)
-            .await?;
+    let message = match mailer.to(job.email.clone()).build(&mail) {
+        Ok(message) => message,
+        Err(error) => {
+            postpone(&tx, &id, intent.attempts).await?;
+            tx.commit().await?;
+            return Err(error);
+        }
+    };
+    let record =
+        token_record.map(|(uid, version, purpose, hash)| (uid, version, purpose, hash, job.email));
+    deliver(tx, mailer, &id, intent.attempts, &message, record).await
+}
+
+type TokenRecord = (String, i64, String, String, String);
+
+async fn deliver(
+    tx: sea_orm::DatabaseTransaction,
+    mailer: &Mailer,
+    id: &str,
+    attempts: i32,
+    message: &MailMessage,
+    token_record: Option<TokenRecord>,
+) -> Result<bool, AppError> {
+    if let Err(error) = mailer.send_message(message).await {
+        postpone(&tx, id, attempts).await?;
         tx.commit().await?;
         return Err(error);
     }
-    if let Some((uid, version, hash)) = token_record {
+    if let Some((uid, version, purpose, hash, email)) = token_record {
         account_tokens::Entity::delete_many()
             .filter(account_tokens::Column::UserId.eq(&uid))
-            .filter(account_tokens::Column::Purpose.eq(&job.purpose))
+            .filter(account_tokens::Column::Purpose.eq(&purpose))
             .exec(&tx)
             .await?;
         account_tokens::Entity::insert(account_tokens::ActiveModel {
             token_hash: Set(hash),
             user_id: Set(uid),
-            purpose: Set(job.purpose.clone()),
-            target_email: Set(Some(job.email.clone())),
+            purpose: Set(purpose),
+            target_email: Set(Some(email)),
             security_version: Set(version),
             expires_at: Set(now() + Duration::minutes(15)),
         })
         .exec_without_returning(&tx)
         .await?;
     }
-    delete_intent.exec(&tx).await?;
+    mail_outbox::Entity::delete_by_id(id.to_owned())
+        .exec(&tx)
+        .await?;
     tx.commit().await?;
     Ok(true)
+}
+
+async fn postpone(
+    tx: &sea_orm::DatabaseTransaction,
+    id: &str,
+    attempts: i32,
+) -> Result<(), AppError> {
+    let delay = 30 * (1i64 << attempts.clamp(0, 7));
+    mail_outbox::Entity::update_many()
+        .col_expr(
+            mail_outbox::Column::Attempts,
+            Expr::col(mail_outbox::Column::Attempts).add(1),
+        )
+        .col_expr(
+            mail_outbox::Column::AvailableAt,
+            Expr::value(now() + Duration::seconds(delay)),
+        )
+        .filter(mail_outbox::Column::Id.eq(id))
+        .exec(tx)
+        .await?;
+    Ok(())
 }
 
 const MAINTENANCE_BATCH: u64 = 1000;

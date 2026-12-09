@@ -4,10 +4,7 @@ use crate::{
     database::now,
     domain::users::User,
     errors::AppError,
-    infrastructure::{
-        crypto::Vault,
-        entities::{mail_outbox, users},
-    },
+    infrastructure::{crypto::Vault, entities::users},
 };
 use async_trait::async_trait;
 use sea_orm::{
@@ -72,17 +69,7 @@ pub(super) async fn queue_mail<C: ConnectionTrait>(
     db: &C,
     payload: Vec<u8>,
 ) -> Result<(), AppError> {
-    let now = now();
-    mail_outbox::Entity::insert(mail_outbox::ActiveModel {
-        id: Set(uuid::Uuid::new_v4().to_string()),
-        payload: Set(payload),
-        attempts: Set(0),
-        available_at: Set(now),
-        created_at: Set(now),
-    })
-    .exec_without_returning(db)
-    .await?;
-    Ok(())
+    crate::mail::enqueue(db, payload).await
 }
 
 #[async_trait]
