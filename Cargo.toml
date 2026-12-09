@@ -10,7 +10,7 @@ axum = { version = "0.8", features = ["ws"] }
 argon2 = "0.6"
 async-trait = "0.1"
 aes-gcm = "0.10"
-base64 = "0.22"
+base64 = "0.23"
 getrandom = "0.4"
 sha2 = "0.11"
 subtle = "2"
