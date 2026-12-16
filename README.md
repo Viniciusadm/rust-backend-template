@@ -87,7 +87,9 @@ must be supplied by each application. See [SECURITY.md](SECURITY.md).
 ## Docker and production
 
 BuildKit cache mounts reuse crate downloads and compiled dependencies after source
-changes. Release builds use the committed Cargo.lock and strip binary symbols.
+changes. `scripts/reuse-crates.sh` recompiles only the crates whose content changed,
+plus the ones that depend on them. The project's own crates build at `opt-level = 1`,
+which compiles faster; dependencies stay at 3. Release builds use the committed Cargo.lock and strip binary symbols.
 Development/test builds keep backtrace line information instead of full debug
 symbols; use `CARGO_PROFILE_DEV_DEBUG=2 cargo build` for variable inspection.
 
@@ -99,6 +101,18 @@ with an immutable image, a protected production environment and your HTTPS ingre
 Run `app migrate` separately with migration credentials; runtime accounts should
 have only data-access privileges. The local Compose explicitly runs `app serve`
 and is not a production deployment.
+
+A CI runner starts without the cache mounts. To reuse unchanged crates there, restore a
+`crates-cache` directory, pass it to the build, and export it again for the next run:
+
+```bash
+mkdir -p crates-cache
+docker buildx build --build-context crates-cache=./crates-cache --load -t {{project-name}}:current .
+docker buildx build --build-context crates-cache=./crates-cache --target crates --output crates-cache .
+```
+
+Cache the compiled dependencies too (the `{{project-name}}-cargo-target` mount), under a
+key that includes `Cargo.lock` and `Dockerfile`. Without them every crate is recompiled.
 
 Use `docker system df` to inspect Docker usage and `docker builder prune` to remove
 unused build cache across projects. `cargo clean` removes only local build
@@ -115,12 +129,12 @@ like Laravel's `DB_CONNECTION`:
 | `mysql` (default) | MySQL 8 | 3306 | Non-`root` user, password, `DB_TLS=true` (`VerifyIdentity`). |
 | `pgsql` | PostgreSQL | 5432 | Non-`postgres` user, password, `DB_TLS=true` (`verify-full`). |
 
-- Entities live in [`src/infrastructure/entities`](src/infrastructure/entities), one
+- Entities live in [`crates/infrastructure/src/entities`](crates/infrastructure/src/entities), one
   file per table. Repositories use the query builder, never raw SQL, so no query is
   tied to a dialect.
 - Timestamps are computed in Rust (`database::now()`, UTC, microsecond precision)
   and bound as parameters; the code never calls database clock functions.
-- Migrations are Rust code in [`src/database/migrations`](src/database/migrations),
+- Migrations are Rust code in [`crates/migrations/src`](crates/migrations/src),
   applied by `app migrate` (or `RUN_MIGRATIONS=true` locally) and tracked in the
   `seaql_migrations` table. To add one, create `mNNNN_description.rs` there and
   append it to `Migrator::migrations()`.
@@ -268,32 +282,35 @@ Dependencies point inward: `api` depends on `application`, which depends on `dom
 
 | Path | What it is |
 | --- | --- |
-| [`src/domain`](src/domain) | Pure types and rules, with no axum, sqlx or serde: value objects (`DomainId`, `Email`, `NonEmptyString`, `UtcDateTime`) and the `User` entity. |
-| [`src/application`](src/application) | Use cases and ports. `auth` declares `UserRepository`, `PasswordHasher`, `TokenIssuer` and `TokenVerifier`, and `AuthUseCases` is generic over them. `realtime` declares `RealtimePublisher`. |
-| [`src/infrastructure`](src/infrastructure) | Adapters that implement the ports: `Argon2PasswordHasher`, `JwtTokenService` and `SqlUserRepository` with its row mapper, plus the SeaORM entities, and `realtime` (connection hub, WebSocket tickets, in-memory and Redis publishers). |
-| [`src/database`](src/database) | Connection (MySQL or PostgreSQL), migrations and the UTC clock. |
-| [`src/cache`](src/cache) | `Cache` facade and the `array`, `file`, `database` and `redis` stores, selected by `cache::connect` from `CACHE_STORE`. |
-| [`src/mail`](src/mail) | `Mailer` facade, `Mailable` trait, minijinja views and the `smtp`, `log` and `array` transports, selected by `mail::connect` from `MAIL_MAILER`. |
+| [`crates/domain/src`](crates/domain/src) | Pure types and rules, with no axum, sqlx or serde: value objects (`DomainId`, `Email`, `NonEmptyString`, `UtcDateTime`) and the `User` entity. |
+| [`crates/application/src`](crates/application/src) | Use cases and ports. `auth` declares `UserRepository`, `PasswordHasher`, `TokenIssuer` and `TokenVerifier`, and `AuthUseCases` is generic over them. `realtime` declares `RealtimePublisher`. |
+| [`crates/infrastructure/src`](crates/infrastructure/src) | Adapters that implement the ports: `Argon2PasswordHasher`, `JwtTokenService` and `SqlUserRepository` with its row mapper, plus the SeaORM entities, and `realtime` (connection hub, WebSocket tickets, in-memory and Redis publishers). |
+| [`crates/database/src`](crates/database/src) | Connection (MySQL or PostgreSQL), migrations and the UTC clock. |
+| [`crates/infrastructure/src/cache`](crates/infrastructure/src/cache) | `Cache` facade and the `array`, `file`, `database` and `redis` stores, selected by `cache::connect` from `CACHE_STORE`. |
+| [`crates/infrastructure/src/mail`](crates/infrastructure/src/mail) | `Mailer` facade, `Mailable` trait, minijinja views and the `smtp`, `log` and `array` transports, selected by `mail::connect` from `MAIL_MAILER`. |
 | [`resources/views`](resources/views) | Mail templates. |
-| [`src/config`](src/config) | `AppConfig::from_env()`. |
-| [`src/errors`](src/errors) | `AppError`, the single error type, with stable codes. |
-| [`src/api`](src/api) | HTTP layer: `AppState` (database pool, config, limiters, token and crypto services, cache, mailer and realtime hub), DTOs, the `AuthenticatedUser` extractor and the routes. |
+| [`crates/config/src`](crates/config/src) | `AppConfig::from_env()`. |
+| [`crates/errors/src`](crates/errors/src) | `AppError`, the single error type, with stable codes. |
+| [`crates/api/src`](crates/api/src) | HTTP layer: `AppState` (database pool, config, limiters, token and crypto services, cache, mailer and realtime hub), DTOs, the `AuthenticatedUser` extractor and the routes. |
+
+The project is a Cargo workspace: each layer is a crate in `crates/`, and the root package in `src/` re-exports them (`{{crate_name}}::domain`, `{{crate_name}}::api`…) and has the binary. Inside a crate the other layers keep their names (`crate::domain::…`), declared in its `lib.rs`, and it sees only the crates in its `Cargo.toml`. `AppError` converts to an HTTP response in `crates/errors/src/response.rs`.
 
 Rules the layout follows:
 
 - No global state or service locator. `AppState` holds only infrastructure; each handler builds its use case.
 - The domain does not know the framework.
-- Every error goes through `AppError` and is mapped to HTTP in `app_error()`.
+- Every error goes through `AppError` and is mapped to HTTP in its `IntoResponse`.
+- No layer depends on `migrations`, so a new migration recompiles only its crate and the binary. A constant that a migration also uses is declared in both places.
 - Use cases are generic over their ports, so they are tested with fakes and no database.
 
 ## Adding a feature
 
 A new feature (for example `products`) repeats the same layers:
 
-1. Application: `src/application/products/` with `ports.rs` (the `ProductRepository` trait), `commands.rs` (input and output DTOs), `use_cases.rs` (`ProductUseCases<R>`) and `mod.rs`; register it in `src/application/mod.rs`.
-2. Domain: `src/domain/products/` with its entities; new value objects go in `src/domain/value_objects.rs`.
-3. Infrastructure: a migration `src/database/migrations/mNNNN_create_products.rs` registered in `Migrator`, an entity `src/infrastructure/entities/products.rs`, and `src/infrastructure/repositories/products.rs` implementing the trait with the query builder, with conversion to the domain in `mapper.rs`.
-4. API: `src/api/routes/v1/products.rs` with `router()` and the handlers, merged in `src/api/routes/v1/mod.rs`; request DTOs in `src/api/dto/products.rs` with `From<Request> for Command`.
+1. Application: `crates/application/src/products/` with `ports.rs` (the `ProductRepository` trait), `commands.rs` (input and output DTOs), `use_cases.rs` (`ProductUseCases<R>`) and `mod.rs`; register it in `crates/application/src/lib.rs`.
+2. Domain: `crates/domain/src/products/` with its entities; new value objects go in `crates/domain/src/value_objects.rs`.
+3. Infrastructure: a migration `crates/migrations/src/mNNNN_create_products.rs` registered in `Migrator`, an entity `crates/infrastructure/src/entities/products.rs`, and `crates/infrastructure/src/repositories/products.rs` implementing the trait with the query builder, with conversion to the domain in `mapper.rs`.
+4. API: `crates/api/src/routes/v1/products.rs` with `router()` and the handlers, merged in `crates/api/src/routes/v1/mod.rs`; request DTOs in `crates/api/src/dto/products.rs` with `From<Request> for Command`.
 5. Tests: `tests/products_use_cases.rs` with fakes of the ports, following `tests/auth_use_cases.rs`.
 
 ## Tests and security checks

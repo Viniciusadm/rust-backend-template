@@ -2,7 +2,7 @@
 use {{crate_name}}::{
     application::auth::Principal,
     domain::{DomainId, Email, NonEmptyString},
-    infrastructure::auth::PasswordPolicy,
+    infrastructure::auth::load_password_policy,
 };
 
 #[test]
@@ -21,7 +21,7 @@ fn input_boundaries_are_enforced() {
 }
 #[test]
 fn passwords_are_never_truncated_or_trimmed() {
-    let p = PasswordPolicy::load(None).unwrap();
+    let p = load_password_policy(None).unwrap();
     assert!(p.validate("short").is_err());
     assert!(p.validate(&"x".repeat(129)).is_err());
     assert!(p.validate("  a unique passphrase  ").is_ok());

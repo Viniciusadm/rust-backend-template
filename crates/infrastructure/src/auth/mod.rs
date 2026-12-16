@@ -190,25 +190,23 @@ impl TokenVerifier for JwtTokenService {
 fn invalid() -> AppError {
     AppError::Unauthorized("invalid credentials".into())
 }
-impl PasswordPolicy {
-    pub fn load(path: Option<&str>) -> Result<Self, AppError> {
-        let data = path
-            .map(|p| {
-                if std::fs::metadata(p)
-                    .map_err(|_| AppError::Configuration("password blocklist unavailable".into()))?
-                    .len()
-                    > 32 * 1024 * 1024
-                {
-                    return Err(AppError::Configuration(
-                        "blocklist exceeds 32 MiB; use a curated corpus".into(),
-                    ));
-                }
-                std::fs::read_to_string(p)
-                    .map_err(|_| AppError::Configuration("password blocklist unavailable".into()))
-            })
-            .transpose()?;
-        Self::from_digests(data.as_deref())
-    }
+pub fn load_password_policy(path: Option<&str>) -> Result<PasswordPolicy, AppError> {
+    let data = path
+        .map(|p| {
+            if std::fs::metadata(p)
+                .map_err(|_| AppError::Configuration("password blocklist unavailable".into()))?
+                .len()
+                > 32 * 1024 * 1024
+            {
+                return Err(AppError::Configuration(
+                    "blocklist exceeds 32 MiB; use a curated corpus".into(),
+                ));
+            }
+            std::fs::read_to_string(p)
+                .map_err(|_| AppError::Configuration("password blocklist unavailable".into()))
+        })
+        .transpose()?;
+    PasswordPolicy::from_digests(data.as_deref())
 }
 
 #[cfg(test)]
@@ -232,7 +230,7 @@ mod tests {
     }
     #[test]
     fn password_policy_preserves_unicode_and_rejects_common() {
-        let p = PasswordPolicy::load(None).unwrap();
+        let p = load_password_policy(None).unwrap();
         assert!(p.validate("passwordpassword").is_err());
         assert!(p.validate("a unique long phrase with 🦀").is_ok());
         assert!(p.validate("short").is_err());

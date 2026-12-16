@@ -5,7 +5,7 @@ use crate::{
     config::AppConfig,
     errors::AppError,
     infrastructure::{
-        auth::{Argon2PasswordHasher, JwtTokenService, PasswordPolicy},
+        auth::{Argon2PasswordHasher, JwtTokenService, PasswordPolicy, load_password_policy},
         crypto::Vault,
         realtime::{LocalPublisher, RealtimeHub},
         repositories::users::SqlUserRepository,
@@ -50,7 +50,7 @@ impl AppState {
             &config.encryption_key,
             config.previous_encryption_key.as_ref(),
         );
-        let policy = PasswordPolicy::load(config.password_blocklist.as_deref())?;
+        let policy = load_password_policy(config.password_blocklist.as_deref())?;
         let passwords = Argon2PasswordHasher::new(config.hash_concurrency)?;
         let realtime = RealtimeHub::new(
             config.realtime.max_connections,

@@ -7,7 +7,7 @@ use {{crate_name}}::{
     config::{AppConfig, CacheStoreKind, RealtimeDriver, RedisConfig},
     database::{migrations::migrate, now},
     infrastructure::{
-        auth::{Argon2PasswordHasher, JwtTokenService, PasswordPolicy},
+        auth::{Argon2PasswordHasher, JwtTokenService, load_password_policy},
         crypto::Vault,
         entities::users,
         realtime::{self, RealtimeHub},
@@ -164,7 +164,7 @@ async fn authenticated_socket_exchanges_messages_and_closes_on_revocation() {
         Argon2PasswordHasher::new(2).unwrap(),
         JwtTokenService::new(SECRET),
         vault,
-        PasswordPolicy::load(None).unwrap(),
+        load_password_policy(None).unwrap(),
         "backend".into(),
     );
     let email = format!("{}@example.com", uuid::Uuid::new_v4());

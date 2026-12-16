@@ -2,8 +2,14 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 
-use crate::api::dto::common::ErrorResponse;
-use crate::errors::{AppError, CodedKind};
+use crate::{AppError, CodedKind};
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+pub struct ErrorResponse {
+    pub code: String,
+    pub message: String,
+}
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {

@@ -1,0 +1,24 @@
+[package]
+name = "{{project-name}}-application"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+{{project-name}}-domain.workspace = true
+{{project-name}}-errors.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+time.workspace = true
+totp-rs.workspace = true
+tracing.workspace = true
+uuid.workspace = true

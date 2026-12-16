@@ -1,0 +1,13 @@
+[package]
+name = "{{project-name}}-domain"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+time.workspace = true
+uuid.workspace = true

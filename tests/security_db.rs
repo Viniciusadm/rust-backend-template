@@ -5,7 +5,7 @@ use {{crate_name}}::{
     database::{migrations::migrate, now},
     errors::AppError,
     infrastructure::{
-        auth::{Argon2PasswordHasher, JwtTokenService, PasswordPolicy},
+        auth::{Argon2PasswordHasher, JwtTokenService, load_password_policy},
         crypto::{Vault, random_token, token_hash},
         entities::{account_tokens, auth_sessions, mail_outbox, refresh_tokens, users},
         repositories::users::SqlUserRepository,
@@ -39,7 +39,7 @@ fn use_cases(db: &DatabaseConnection, vault: Vault) -> (SqlUserRepository, Auth)
         Argon2PasswordHasher::new(2).unwrap(),
         JwtTokenService::new(SECRET),
         vault,
-        PasswordPolicy::load(None).unwrap(),
+        load_password_policy(None).unwrap(),
         "backend".into(),
     );
     (repo, auth)
@@ -581,7 +581,7 @@ async fn email_change_requires_a_purpose_bound_link_and_revokes_sessions() {
 async fn mail_delivery_uses_encrypted_intents_and_real_smtp() {
     use {{crate_name}}::{
         config::{MailConfig, MailDriver, MailEncryption, SmtpConfig},
-        infrastructure::mail::deliver_one,
+        infrastructure::outbox::deliver_one,
         mail,
     };
     let (root, db, _repo, auth, schema) = isolated_fixture().await;

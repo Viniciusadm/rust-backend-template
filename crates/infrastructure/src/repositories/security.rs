@@ -48,7 +48,7 @@ async fn notify<C: ConnectionTrait>(db: &C, uid: &str, vault: &Vault) -> Result<
         .one(db)
         .await?
         .ok_or_else(|| AppError::Persistence("database operation failed".into()))?;
-    let bytes = serde_json::to_vec(&crate::infrastructure::mail::MailJob {
+    let bytes = serde_json::to_vec(&crate::infrastructure::outbox::MailJob {
         email: user.email,
         purpose: "notice".into(),
         user_id: None,

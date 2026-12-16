@@ -1,11 +1,22 @@
-[package]
-name = "{{project-name}}"
+[workspace]
+members = ["crates/*"]
+default-members = [".", "crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 publish = false
 edition = "2024"
 rust-version = "1.94"
 
-[dependencies]
+[workspace.dependencies]
+{{project-name}}-api = { path = "crates/api" }
+{{project-name}}-application = { path = "crates/application" }
+{{project-name}}-config = { path = "crates/config" }
+{{project-name}}-database = { path = "crates/database" }
+{{project-name}}-domain = { path = "crates/domain" }
+{{project-name}}-errors = { path = "crates/errors" }
+{{project-name}}-infrastructure = { path = "crates/infrastructure" }
+{{project-name}}-migrations = { path = "crates/migrations" }
 axum = { version = "0.8", features = ["ws"] }
 argon2 = "0.6"
 async-trait = "0.1"
@@ -36,7 +47,39 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v4"] }
 
+[package]
+name = "{{project-name}}"
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+{{project-name}}-api.workspace = true
+{{project-name}}-application.workspace = true
+{{project-name}}-config.workspace = true
+{{project-name}}-database.workspace = true
+{{project-name}}-domain.workspace = true
+{{project-name}}-errors.workspace = true
+{{project-name}}-infrastructure.workspace = true
+{{project-name}}-migrations.workspace = true
+axum.workspace = true
+base64.workspace = true
+dotenvy.workspace = true
+getrandom.workspace = true
+sea-orm.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
 [dev-dependencies]
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+totp-rs.workspace = true
+url.workspace = true
+uuid.workspace = true
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite = "0.29"
@@ -47,4 +90,8 @@ tokio-tungstenite = "0.29"
 debug = "line-tables-only"
 
 [profile.release]
+opt-level = 1
 strip = "symbols"
+
+[profile.release.package."*"]
+opt-level = 3

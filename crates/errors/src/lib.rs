@@ -1,3 +1,7 @@
+use {{crate_name}}_domain as domain;
+
+mod response;
+
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

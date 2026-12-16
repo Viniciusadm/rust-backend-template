@@ -1,4 +1,5 @@
-pub mod migrations;
+use {{crate_name}}_config as config;
+
 pub mod pool;
 pub mod transaction;
 

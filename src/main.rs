@@ -4,7 +4,7 @@ use {{crate_name}}::{
     database,
     infrastructure::{
         crypto::{Vault, random_token},
-        mail::{deliver_one, maintenance},
+        outbox::{deliver_one, maintenance},
         realtime::{self, RealtimeHub},
     },
     mail,
