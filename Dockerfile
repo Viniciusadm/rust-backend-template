@@ -24,7 +24,7 @@ RUN --mount=type=cache,id={{project-name}}-cargo-target,target=/app/target,shari
 FROM scratch AS crates
 COPY --from=crates-pack /crates.tar /crates.tar
 
-FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:eaa0c377a38e4c67f4192fd5fe9d24d39d51c4531613d97731537f9d33460ae4
+FROM cgr.dev/chainguard/glibc-dynamic:latest@sha256:a6de5304f0918018c49bb04bc21f39e6ca8495b5dca2db3a4afe2ae85b466763
 COPY --from=build --chmod=0555 /app/app /usr/local/bin/app
 COPY --from=build /app/resources/views /usr/local/share/app/views
 USER 65532:65532
