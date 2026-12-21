@@ -26,4 +26,4 @@ jobs:
             cargo generate --path . --name fuzz-app --destination "$RUNNER_TEMP" --silent
             cd "$RUNNER_TEMP/fuzz-app"
           fi
-          cargo fuzz run untrusted_inputs -- -max_total_time=120 -rss_limit_mb=1024 -max_len=20000
+          cargo fuzz run --target x86_64-unknown-linux-gnu untrusted_inputs -- -max_total_time=120 -rss_limit_mb=1024 -max_len=20000
