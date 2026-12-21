@@ -22,7 +22,7 @@ jobs:
       - name: Fuzz the generated application
         run: |
           # Template checkouts have a placeholder package name; generated services do not.
-          if rg -q '\{\{project-name\}\}' Cargo.toml; then
+          if grep -Fq '{{project-name}}' Cargo.toml; then
             cargo generate --path . --name fuzz-app --destination "$RUNNER_TEMP" --silent
             cd "$RUNNER_TEMP/fuzz-app"
           fi
