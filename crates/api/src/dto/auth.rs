@@ -1,5 +1,21 @@
-use crate::application::auth::{AuthenticatedSession, LoginCommand, RegisterCommand};
+use crate::{
+    application::auth::{AuthenticatedSession, LoginCommand, PasswordPolicy, RegisterCommand},
+    domain::{Email, NonEmptyString},
+};
 use serde::{Deserialize, Serialize};
+use validator::{Validate, ValidationError};
+
+fn email(value: &str) -> Result<(), ValidationError> {
+    Email::new(value)
+        .map(|_| ())
+        .map_err(|_| ValidationError::new("email"))
+}
+fn display_name(value: &str) -> Result<(), ValidationError> {
+    NonEmptyString::new(value, "display_name")
+        .map(|_| ())
+        .map_err(|_| ValidationError::new("invalid"))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LoginRequest {
@@ -16,11 +32,14 @@ impl From<LoginRequest> for LoginCommand {
         }
     }
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Validate)]
 #[serde(deny_unknown_fields)]
 pub struct RegisterRequest {
+    #[validate(custom(function = "display_name"))]
     pub display_name: String,
+    #[validate(custom(function = "email"))]
     pub email: String,
+    #[validate(length(min = "PasswordPolicy::MIN_LENGTH", max = "PasswordPolicy::MAX_LENGTH"))]
     pub password: String,
 }
 impl From<RegisterRequest> for RegisterCommand {
@@ -68,9 +87,10 @@ pub struct MeUser {
 pub struct RefreshRequest {
     pub refresh_token: String,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Validate)]
 #[serde(deny_unknown_fields)]
 pub struct EmailRequest {
+    #[validate(custom(function = "email"))]
     pub email: String,
 }
 #[derive(Deserialize)]
@@ -80,10 +100,11 @@ pub struct ActionRequest {
     pub password: Option<String>,
     pub mfa_code: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Validate)]
 #[serde(deny_unknown_fields)]
 pub struct PasswordRequest {
     pub current_password: String,
+    #[validate(length(min = "PasswordPolicy::MIN_LENGTH", max = "PasswordPolicy::MAX_LENGTH"))]
     pub new_password: String,
     pub mfa_code: Option<String>,
 }
@@ -93,10 +114,11 @@ pub struct ReauthRequest {
     pub password: String,
     pub code: Option<String>,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Validate)]
 #[serde(deny_unknown_fields)]
 pub struct ChangeEmailRequest {
     pub password: String,
+    #[validate(custom(function = "email"))]
     pub email: String,
     pub mfa_code: Option<String>,
 }

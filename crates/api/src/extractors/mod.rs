@@ -1,5 +1,4 @@
 pub mod auth;
-pub mod json;
 
+pub use alicerce::http::{ApiJson, ValidJson};
 pub use auth::AuthenticatedUser;
-pub use json::ApiJson;

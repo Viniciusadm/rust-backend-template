@@ -278,3 +278,46 @@ async fn every_sensitive_route_requires_a_live_session() {
         );
     }
 }
+
+#[tokio::test]
+async fn registration_reports_every_invalid_field() {
+    let response = app_without_database()
+        .oneshot(json_post(
+            "/api/v1/auth/register",
+            r#"{"display_name":" ","email":"a@@example.com","password":"short"}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = body_json(response).await;
+    assert_eq!(body["code"], "validation_error");
+    assert_eq!(body["errors"]["display_name"][0]["code"], "invalid");
+    assert_eq!(body["errors"]["email"][0]["code"], "email");
+    assert_eq!(body["errors"]["password"][0]["code"], "length");
+    assert!(!body.to_string().contains("short"));
+}
+#[tokio::test]
+async fn shape_errors_name_the_field() {
+    let response = app_without_database()
+        .oneshot(json_post(
+            "/api/v1/auth/login",
+            r#"{"email":"a@example.com"}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        body_json(response).await["errors"]["password"][0]["code"],
+        "required"
+    );
+}
+#[tokio::test]
+async fn account_changes_require_a_session_before_validation() {
+    for path in ["/auth/password/change", "/auth/email/change"] {
+        let response = app_without_database()
+            .oneshot(json_post(&format!("/api/v1{path}"), "{}"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+    }
+}

@@ -1,3 +1,5 @@
+use alicerce::errors::AppError;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DomainId(String);
 
@@ -102,6 +104,16 @@ impl std::fmt::Display for DomainValidationError {
         match self {
             Self::Empty(field) => write!(f, "{field} must not be empty"),
             Self::Invalid(field) => write!(f, "{field} is invalid"),
+        }
+    }
+}
+
+impl From<DomainValidationError> for AppError {
+    fn from(value: DomainValidationError) -> Self {
+        let message = value.to_string();
+        match value {
+            DomainValidationError::Empty(field) => Self::field(field, "required", message),
+            DomainValidationError::Invalid(field) => Self::field(field, "invalid", message),
         }
     }
 }

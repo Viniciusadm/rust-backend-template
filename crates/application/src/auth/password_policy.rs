@@ -6,6 +6,9 @@ pub struct PasswordPolicy {
     blocked: Arc<HashSet<String>>,
 }
 impl PasswordPolicy {
+    pub const MIN_LENGTH: u64 = 15;
+    pub const MAX_LENGTH: u64 = 128;
+
     pub fn from_digests(data: Option<&str>) -> Result<Self, AppError> {
         let mut blocked = HashSet::new();
         for p in [
@@ -38,7 +41,7 @@ impl PasswordPolicy {
         })
     }
     pub fn validate(&self, password: &str) -> Result<(), AppError> {
-        if !(15..=128).contains(&password.chars().count())
+        if !(Self::MIN_LENGTH..=Self::MAX_LENGTH).contains(&(password.chars().count() as u64))
             || password.len() > 512
             || self.blocked.contains(&token_hash(password))
         {

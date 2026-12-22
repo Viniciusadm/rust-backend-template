@@ -10,7 +10,7 @@ doctest = false
 
 [dependencies]
 {{project-name}}-domain.workspace = true
-{{project-name}}-errors.workspace = true
+alicerce.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 getrandom.workspace = true

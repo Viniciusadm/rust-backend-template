@@ -2,6 +2,7 @@
 use {{crate_name}}::{
     application::auth::Principal,
     domain::{DomainId, Email, NonEmptyString},
+    errors::AppError,
     infrastructure::auth::load_password_policy,
 };
 
@@ -18,6 +19,13 @@ fn input_boundaries_are_enforced() {
         Email::new(" A@EXAMPLE.COM ").unwrap().as_str(),
         "a@example.com"
     );
+}
+#[test]
+fn domain_errors_name_the_invalid_field() {
+    let AppError::Fields(errors) = AppError::from(Email::new("a@@example.com").unwrap_err()) else {
+        panic!("expected a field error");
+    };
+    assert_eq!(errors.get("email")[0].code, "invalid");
 }
 #[test]
 fn passwords_are_never_truncated_or_trimmed() {

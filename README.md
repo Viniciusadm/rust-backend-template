@@ -282,7 +282,7 @@ Dependencies point inward: `api` depends on `application`, which depends on `dom
 
 | Path | What it is |
 | --- | --- |
-| [`crates/domain/src`](crates/domain/src) | Pure types and rules, with no axum, sqlx or serde: value objects (`DomainId`, `Email`, `NonEmptyString`, `UtcDateTime`) and the `User` entity. |
+| [`crates/domain/src`](crates/domain/src) | Pure types and rules, with no axum or sqlx: value objects (`DomainId`, `Email`, `NonEmptyString`, `UtcDateTime`) and the `User` entity. |
 | [`crates/application/src`](crates/application/src) | Use cases and ports. `auth` declares `UserRepository`, `PasswordHasher`, `TokenIssuer` and `TokenVerifier`, and `AuthUseCases` is generic over them. `realtime` declares `RealtimePublisher`. |
 | [`crates/infrastructure/src`](crates/infrastructure/src) | Adapters that implement the ports: `Argon2PasswordHasher`, `JwtTokenService` and `SqlUserRepository` with its row mapper, plus the SeaORM entities, and `realtime` (connection hub, WebSocket tickets, in-memory and Redis publishers). |
 | [`crates/database/src`](crates/database/src) | Connection (MySQL or PostgreSQL), migrations and the UTC clock. |
@@ -290,18 +290,38 @@ Dependencies point inward: `api` depends on `application`, which depends on `dom
 | [`crates/infrastructure/src/mail`](crates/infrastructure/src/mail) | `Mailer` facade, `Mailable` trait, minijinja views and the `smtp`, `log` and `array` transports, selected by `mail::connect` from `MAIL_MAILER`. |
 | [`resources/views`](resources/views) | Mail templates. |
 | [`crates/config/src`](crates/config/src) | `AppConfig::from_env()`. |
-| [`crates/errors/src`](crates/errors/src) | `AppError`, the single error type, with stable codes. |
 | [`crates/api/src`](crates/api/src) | HTTP layer: `AppState` (database pool, config, limiters, token and crypto services, cache, mailer and realtime hub), DTOs, the `AuthenticatedUser` extractor and the routes. |
 
-The project is a Cargo workspace: each layer is a crate in `crates/`, and the root package in `src/` re-exports them (`{{crate_name}}::domain`, `{{crate_name}}::api`…) and has the binary. Inside a crate the other layers keep their names (`crate::domain::…`), declared in its `lib.rs`, and it sees only the crates in its `Cargo.toml`. `AppError` converts to an HTTP response in `crates/errors/src/response.rs`.
+The project is a Cargo workspace: each layer is a crate in `crates/`, and the root package in `src/` re-exports them (`{{crate_name}}::domain`, `{{crate_name}}::api`…) and has the binary. Inside a crate the other layers keep their names (`crate::domain::…`), declared in its `lib.rs`, and it sees only the crates in its `Cargo.toml`.
 
 Rules the layout follows:
 
 - No global state or service locator. `AppState` holds only infrastructure; each handler builds its use case.
 - The domain does not know the framework.
-- Every error goes through `AppError` and is mapped to HTTP in its `IntoResponse`.
+- Every error goes through `AppError`, from `alicerce`, which maps it to HTTP. `DomainValidationError` converts to it with `?` and names the invalid field.
 - No layer depends on `migrations`, so a new migration recompiles only its crate and the binary. A constant that a migration also uses is declared in both places.
 - Use cases are generic over their ports, so they are tested with fakes and no database.
+
+## Shared code
+
+`AppError`, the JSON and query extractors, field validation and pagination come from [alicerce](https://github.com/Viniciusadm/alicerce), a library shared by every project made from this template. Its README documents them. Fix or extend them there, not here, so all projects can get the change.
+
+Each crate enables only what it needs: `domain` and `application` use the errors alone, `api` adds `http` and `infrastructure` adds `sea-orm`. In every crate `crate::errors` is `alicerce::errors`.
+
+The version is the `tag` in the root `Cargo.toml`. To upgrade, change it and run `cargo update -p alicerce`.
+
+Validation errors list every invalid field:
+
+```json
+{
+  "code": "validation_error",
+  "message": "email must be a valid email address (and 1 more error)",
+  "errors": {
+    "email": [{ "code": "email", "message": "email must be a valid email address" }],
+    "password": [{ "code": "length", "message": "password must have a length between 15 and 128" }]
+  }
+}
+```
 
 ## Adding a feature
 
@@ -310,7 +330,7 @@ A new feature (for example `products`) repeats the same layers:
 1. Application: `crates/application/src/products/` with `ports.rs` (the `ProductRepository` trait), `commands.rs` (input and output DTOs), `use_cases.rs` (`ProductUseCases<R>`) and `mod.rs`; register it in `crates/application/src/lib.rs`.
 2. Domain: `crates/domain/src/products/` with its entities; new value objects go in `crates/domain/src/value_objects.rs`.
 3. Infrastructure: a migration `crates/migrations/src/mNNNN_create_products.rs` registered in `Migrator`, an entity `crates/infrastructure/src/entities/products.rs`, and `crates/infrastructure/src/repositories/products.rs` implementing the trait with the query builder, with conversion to the domain in `mapper.rs`.
-4. API: `crates/api/src/routes/v1/products.rs` with `router()` and the handlers, merged in `crates/api/src/routes/v1/mod.rs`; request DTOs in `crates/api/src/dto/products.rs` with `From<Request> for Command`.
+4. API: `crates/api/src/routes/v1/products.rs` with `router()` and the handlers, merged in `crates/api/src/routes/v1/mod.rs`; request DTOs in `crates/api/src/dto/products.rs` with `#[derive(Validate)]` and `From<Request> for Command`. Receive them with `ValidJson<T>` and paginate lists with `alicerce::http::Pagination`.
 5. Tests: `tests/products_use_cases.rs` with fakes of the ports, following `tests/auth_use_cases.rs`.
 
 ## Tests and security checks

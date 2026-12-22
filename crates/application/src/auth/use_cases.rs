@@ -95,7 +95,9 @@ where
             .as_str()
             .to_owned();
         let email = Email::new(command.email)?.as_str().to_owned();
-        self.policy.validate(&command.password)?;
+        self.policy
+            .validate(&command.password)
+            .map_err(|e| e.on_field("password", "password"))?;
         // Hash even duplicate registrations: response and expensive work are the same.
         let password_hash = self
             .password_hasher
@@ -206,7 +208,9 @@ where
         };
         let replacement = if purpose == "reset" {
             let p = password.ok_or_else(invalid)?;
-            self.policy.validate(p)?;
+            self.policy
+                .validate(p)
+                .map_err(|e| e.on_field("password", "password"))?;
             Some(self.password_hasher.hash_password(p).await?)
         } else {
             None
@@ -256,7 +260,9 @@ where
         replacement: &str,
         mfa_code: Option<&str>,
     ) -> Result<(), AppError> {
-        self.policy.validate(replacement)?;
+        self.policy
+            .validate(replacement)
+            .map_err(|e| e.on_field("new_password", "password"))?;
         let user = self.reauthenticate(p, current, mfa_code).await?;
         let hash = self.password_hasher.hash_password(replacement).await?;
         if !self
@@ -283,7 +289,11 @@ where
         let user = self.reauthenticate(p, password, mfa_code).await?;
         let email = Email::new(email)?.as_str().to_owned();
         if email == user.email.as_str() {
-            return Err(AppError::Validation("new email must differ".into()));
+            return Err(AppError::field(
+                "email",
+                "unchanged",
+                "new email must differ",
+            ));
         }
         self.users
             .queue_action(self.mail_payload(

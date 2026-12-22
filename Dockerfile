@@ -12,6 +12,7 @@ COPY resources resources
 # Persist downloads and compiled dependencies even when application sources change.
 # Copy the binary outside the cache mount so the runtime stage can access it.
 RUN --mount=type=cache,id={{project-name}}-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id={{project-name}}-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id={{project-name}}-cargo-target,target=/app/target,sharing=locked \
     if [ -f /crates-cache/crates.tar ]; then tar -xf /crates-cache/crates.tar -C target; fi \
     && sh scripts/reuse-crates.sh \

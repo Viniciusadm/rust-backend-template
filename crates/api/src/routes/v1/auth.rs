@@ -1,7 +1,7 @@
 use crate::{
     api::{
         dto::auth::*,
-        extractors::{ApiJson, AuthenticatedUser},
+        extractors::{ApiJson, AuthenticatedUser, ValidJson},
         rate_limit::limit_requests,
         state::AppState,
     },
@@ -65,7 +65,7 @@ async fn login(
 }
 async fn register(
     State(s): State<AppState>,
-    ApiJson(r): ApiJson<RegisterRequest>,
+    ValidJson(r): ValidJson<RegisterRequest>,
 ) -> Result<StatusCode, AppError> {
     s.limit_account(&r.email).await?;
     s.auth_use_cases()?.register(r.into()).await?;
@@ -96,7 +96,7 @@ async fn logout_all(
 }
 async fn request_verify(
     State(s): State<AppState>,
-    ApiJson(r): ApiJson<EmailRequest>,
+    ValidJson(r): ValidJson<EmailRequest>,
 ) -> Result<StatusCode, AppError> {
     s.limit_account(&r.email).await?;
     s.auth_use_cases()?
@@ -106,7 +106,7 @@ async fn request_verify(
 }
 async fn request_reset(
     State(s): State<AppState>,
-    ApiJson(r): ApiJson<EmailRequest>,
+    ValidJson(r): ValidJson<EmailRequest>,
 ) -> Result<StatusCode, AppError> {
     s.limit_account(&r.email).await?;
     s.auth_use_cases()?.request_action(r.email, "reset").await?;
@@ -150,7 +150,7 @@ async fn confirm_email(
 async fn change_password(
     State(s): State<AppState>,
     a: AuthenticatedUser,
-    ApiJson(r): ApiJson<PasswordRequest>,
+    ValidJson(r): ValidJson<PasswordRequest>,
 ) -> Result<StatusCode, AppError> {
     s.limit_account(&a.0.user_id).await?;
     s.auth_use_cases()?
@@ -166,7 +166,7 @@ async fn change_password(
 async fn change_email(
     State(s): State<AppState>,
     a: AuthenticatedUser,
-    ApiJson(r): ApiJson<ChangeEmailRequest>,
+    ValidJson(r): ValidJson<ChangeEmailRequest>,
 ) -> Result<StatusCode, AppError> {
     s.limit_account(&a.0.user_id).await?;
     s.auth_use_cases()?

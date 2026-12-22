@@ -1,10 +1,10 @@
 use crate as api;
 
+use alicerce::errors;
 use {{crate_name}}_application as application;
 use {{crate_name}}_config as config;
 use {{crate_name}}_database as database;
 use {{crate_name}}_domain as domain;
-use {{crate_name}}_errors as errors;
 use {{crate_name}}_infrastructure as infrastructure;
 use {{crate_name}}_infrastructure::cache;
 use {{crate_name}}_infrastructure::mail;

@@ -9,5 +9,6 @@ rust-version.workspace = true
 doctest = false
 
 [dependencies]
+alicerce.workspace = true
 time.workspace = true
 uuid.workspace = true
